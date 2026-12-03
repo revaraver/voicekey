@@ -94,6 +94,7 @@ struct State {
     chord_active: bool,
     /// 点按纯修饰键组合防抖
     tap_combo_down: bool,
+    tap_combo_last: Option<Instant>,
 }
 
 pub fn start(shared: Arc<Shared>, tx: UnboundedSender<HotEvent>) {
@@ -194,10 +195,22 @@ fn handle(sh: &Shared, st: &Arc<Mutex<State>>, tx: &UnboundedSender<HotEvent>, e
                     if pressed && cur_mask == target_mask {
                         if !s.tap_combo_down {
                             s.tap_combo_down = true;
+                            // 打断正在计时的长按子集组合，防止 Shift+Win 撞上 Ctrl+Shift+Win
+                            if s.chord_on && !s.chord_active {
+                                s.chord_on = false;
+                                s.gen += 1;
+                                let _ = tx.send(HotEvent::Cancel);
+                            }
                             if s.down_code.is_some() && !s.active {
                                 cancel_pending(&mut s, tx);
                             }
-                            let _ = tx.send(HotEvent::Tap);
+                            let debounced = s
+                                .tap_combo_last
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(350));
+                            if !debounced {
+                                s.tap_combo_last = Some(Instant::now());
+                                let _ = tx.send(HotEvent::Tap);
+                            }
                         }
                         return false;
                     } else if !pressed && cur_mask != target_mask {

@@ -683,7 +683,8 @@ impl Ctl {
             }
             HotEvent::Cancel => self.disarm(),
             HotEvent::LongPress => match self.mode {
-                Mode::Single(_) | Mode::Pick => self.resume(false),
+                Mode::Pick => self.resume(false),
+                Mode::Single(_) => {}
                 _ => self.begin(false),
             },
             HotEvent::Release => {
@@ -698,7 +699,9 @@ impl Ctl {
                 }
                 if self.recording {
                     self.end()
-                } else if matches!(self.mode, Mode::Single(_) | Mode::Pick) {
+                } else if matches!(self.mode, Mode::Single(_)) {
+                    // 单渠道等待云端返回定稿期间忽略误触，不再扣住前一段话重开续录
+                } else if matches!(self.mode, Mode::Pick) {
                     self.resume(true)
                 } else if self.mode != Mode::Idle {
                     self.abort(None)
