@@ -188,6 +188,10 @@ pub struct Settings {
     pub strip_trailing_chars: String,
     /// WebView2 硬件加速（GPU 渲染）；默认关闭以纯 CPU 运行、不抢占显卡
     pub hardware_acceleration: bool,
+    /// 上屏前替换/去除换行符，防止命令行或聊天框误触回车；默认开启
+    pub strip_newlines: bool,
+    /// 换行符替换内容（空字符串表示直接删除，可输入空格或其他符号）
+    pub newline_replacement: String,
 }
 
 impl Default for Settings {
@@ -227,6 +231,8 @@ impl Default for Settings {
             strip_trailing_enabled: true,
             strip_trailing_chars: "，。".into(),
             hardware_acceleration: false,
+            strip_newlines: true,
+            newline_replacement: String::new(),
         }
     }
 }

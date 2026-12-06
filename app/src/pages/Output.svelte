@@ -44,6 +44,20 @@
     <button class="sw" class:on={s.stripTrailingEnabled} onclick={() => save({ stripTrailingEnabled: !s.stripTrailingEnabled })} aria-label="删除句末指定符号"></button>
   </div>
   <div class="row">
+    <div class="lbl">替换换行符（防误触回车）<small>将识别结果中的回车换行替换为指定内容；留空表示直接删除，也可输入空格或其他字符</small></div>
+    {#if s.stripNewlines}
+      <input
+        class="inp"
+        style="width: 140px; text-align: center;"
+        type="text"
+        value={s.newlineReplacement ?? ""}
+        placeholder="留空=直接删除"
+        oninput={(e) => save({ newlineReplacement: e.currentTarget.value })}
+      />
+    {/if}
+    <button class="sw" class:on={s.stripNewlines} onclick={() => save({ stripNewlines: !s.stripNewlines })} aria-label="替换换行符"></button>
+  </div>
+  <div class="row">
     <div class="lbl">剪贴板保留策略<small>控制识别结果何时保留在系统剪贴板，防止焦点丢失导致内容蒸发</small></div>
     <select class="sel" value={s.clipboardMode ?? "always"} onchange={(e) => save({ clipboardMode: e.currentTarget.value as "always" | "on_fail" | "on_success" })}>
       <option value="always">所有识别结果都写入剪贴板</option>

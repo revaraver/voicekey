@@ -489,8 +489,33 @@ fn should_paste(allowed: bool, force: bool) -> bool {
     allowed || force
 }
 
-/// 上屏前按设置去除标点与句末指定符号；只用于真正写入焦点/剪贴板/历史的文字
-fn output_text(strip: bool, strip_trailing_enabled: bool, strip_trailing_chars: &str, text: String) -> String {
+/// 上屏前按设置去除/替换换行符、去除标点与句末指定符号；只用于真正写入焦点/剪贴板/历史的文字
+fn output_text(
+    strip: bool,
+    strip_newlines: bool,
+    newline_replacement: &str,
+    strip_trailing_enabled: bool,
+    strip_trailing_chars: &str,
+    text: String,
+) -> String {
+    let text = if strip_newlines && (text.contains('\n') || text.contains('\r')) {
+        let mut out = String::with_capacity(text.len());
+        let mut in_nl = false;
+        for c in text.chars() {
+            if c == '\r' || c == '\n' {
+                if !in_nl {
+                    out.push_str(newline_replacement);
+                    in_nl = true;
+                }
+            } else {
+                in_nl = false;
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        text
+    };
     let text = if strip {
         voicekey_core::util::strip_punctuation(&text)
     } else {
@@ -505,12 +530,25 @@ fn output_text(strip: bool, strip_trailing_enabled: bool, strip_trailing_chars: 
 
 /// 能输入（或开启强制上屏）就粘贴；否则只写剪贴板，并用和 insert() 相同的浮层提示。结果同时记入识别历史。
 fn deliver_text(app: &AppHandle, text: &str, ch: Channel) -> bool {
-    let (strip, strip_trailing_enabled, strip_trailing_chars) = {
+    let (strip, strip_newlines, newline_replacement, strip_trailing_enabled, strip_trailing_chars) = {
         let state = app.state::<AppState>();
         let s = state.settings.read().unwrap();
-        (s.strip_punctuation, s.strip_trailing_enabled, s.strip_trailing_chars.clone())
+        (
+            s.strip_punctuation,
+            s.strip_newlines,
+            s.newline_replacement.clone(),
+            s.strip_trailing_enabled,
+            s.strip_trailing_chars.clone(),
+        )
     };
-    let text = &output_text(strip, strip_trailing_enabled, &strip_trailing_chars, text.to_owned());
+    let text = &output_text(
+        strip,
+        strip_newlines,
+        &newline_replacement,
+        strip_trailing_enabled,
+        &strip_trailing_chars,
+        text.to_owned(),
+    );
     if text.is_empty() {
         return false;
     }
@@ -575,7 +613,14 @@ impl Ctl {
 
     fn output_text(&self, text: String) -> String {
         let s = self.settings.read().unwrap();
-        output_text(s.strip_punctuation, s.strip_trailing_enabled, &s.strip_trailing_chars, text)
+        output_text(
+            s.strip_punctuation,
+            s.strip_newlines,
+            &s.newline_replacement,
+            s.strip_trailing_enabled,
+            &s.strip_trailing_chars,
+            text,
+        )
     }
 
     fn handle(&mut self, m: Msg) {
