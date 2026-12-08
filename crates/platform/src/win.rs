@@ -390,16 +390,18 @@ fn verify_delivery(fg_before: HWND, before: Option<String>, text: &str) -> bool 
     false
 }
 
-/// 瞬间 Ctrl+V 整段粘贴并核验完整度：
+/// 瞬间 Ctrl+V 整段粘贴并核验前台焦点是否被抢占：
 /// - keep_clipboard=true：写入剪贴板历史并粘贴，不恢复旧剪贴板
 /// - keep_clipboard=false：原子带 Ditto/Win+V 忽略标记粘贴，500ms 后同样隐身恢复原文本或原图片
+/// 注：Ctrl+V 为瞬时整段粘贴，不再依赖 Electron/富文本异步延迟较高的 UIA 文本轮询，避免用户快速回车发送或占位符导致误判“未输入”。
 pub fn paste_verified(text: &str, keep_clipboard: bool) -> bool {
     let fg_before = unsafe { GetForegroundWindow() };
-    let before = uia_focused_text();
 
     if keep_clipboard {
         paste_keep(text);
-        return verify_delivery(fg_before, before, text);
+        std::thread::sleep(Duration::from_millis(60));
+        let fg_after = unsafe { GetForegroundWindow() };
+        return fg_before.is_invalid() || fg_after == fg_before;
     }
 
     let saved: Option<(u32, Vec<u8>)> = get_clipboard_raw(CF_UNICODETEXT)
@@ -413,8 +415,7 @@ pub fn paste_verified(text: &str, keep_clipboard: bool) -> bool {
         .collect();
 
     if !set_clipboard_stealth(CF_UNICODETEXT, &utf16_bytes) {
-        type_text(text);
-        return verify_delivery(fg_before, before, text);
+        return type_text_verified(text);
     }
 
     let seq = unsafe { GetClipboardSequenceNumber() };
@@ -425,7 +426,9 @@ pub fn paste_verified(text: &str, keep_clipboard: bool) -> bool {
         key_input(0x11, 0, KEYEVENTF_KEYUP),
     ]);
 
-    let ok = verify_delivery(fg_before, before, text);
+    std::thread::sleep(Duration::from_millis(60));
+    let fg_after = unsafe { GetForegroundWindow() };
+    let ok = fg_before.is_invalid() || fg_after == fg_before;
 
     if let Some((fmt, raw)) = saved {
         std::thread::spawn(move || {
