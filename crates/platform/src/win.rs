@@ -15,8 +15,12 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
     COINIT_MULTITHREADED,
 };
-use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     AccessibleObjectFromWindow, CUIAutomation, IAccessible, IUIAutomation, IUIAutomationElement,
@@ -271,19 +275,171 @@ fn uia_focused_editable() -> bool {
     }
 }
 
-/// 纯 SendInput 上屏并验证目标输入框文本是否真的变化；若证实未打进去则返回 false 供调用方写入剪贴板兜底
-pub fn type_text_verified(text: &str) -> bool {
-    let before = uia_focused_text();
-    type_text(text);
+const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
+
+unsafe fn alloc_global(bytes: &[u8]) -> Option<windows::Win32::Foundation::HANDLE> {
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).ok()?;
+    let ptr = GlobalLock(hmem);
+    if ptr.is_null() {
+        return None;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+    let _ = GlobalUnlock(hmem);
+    Some(windows::Win32::Foundation::HANDLE(hmem.0))
+}
+
+fn get_clipboard_raw(fmt: u32) -> Option<Vec<u8>> {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut out = None;
+        if let Ok(h) = GetClipboardData(fmt) {
+            if !h.is_invalid() {
+                let hmem = windows::Win32::Foundation::HGLOBAL(h.0);
+                let sz = GlobalSize(hmem);
+                if sz > 0 {
+                    let ptr = GlobalLock(hmem);
+                    if !ptr.is_null() {
+                        out = Some(std::slice::from_raw_parts(ptr as *const u8, sz).to_vec());
+                        let _ = GlobalUnlock(hmem);
+                    }
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+/// 在单次 OpenClipboard 事务内原子写入数据与多重忽略标记：
+/// - "Clipboard Viewer Ignore"（Ditto / CopyQ / KeePass 通用忽略）
+/// - "ExcludeClipboardContentFromMonitorProcessing"（Windows Win+V 忽略）
+/// - "CanIncludeInClipboardHistory" = 0（Windows 剪贴板历史忽略）
+fn set_clipboard_stealth(fmt: u32, data: &[u8]) -> bool {
+    unsafe {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !opened {
+            return false;
+        }
+        let ok = (|| -> bool {
+            if EmptyClipboard().is_err() {
+                return false;
+            }
+            let Some(hdata) = alloc_global(data) else {
+                return false;
+            };
+            if SetClipboardData(fmt, Some(hdata)).is_err() {
+                return false;
+            }
+            // 注册并写入三大忽略标记，确保 Ditto 与 Win+V 均不记录
+            for name in [
+                "Clipboard Viewer Ignore\0",
+                "ExcludeClipboardContentFromMonitorProcessing\0",
+                "CanIncludeInClipboardHistory\0",
+            ] {
+                let wide: Vec<u16> = name.encode_utf16().collect();
+                let cf = RegisterClipboardFormatW(PCWSTR(wide.as_ptr()));
+                if cf != 0 {
+                    let zero = [0u8; 4];
+                    if let Some(hf) = alloc_global(&zero) {
+                        let _ = SetClipboardData(cf, Some(hf));
+                    }
+                }
+            }
+            true
+        })();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+fn verify_delivery(fg_before: HWND, before: Option<String>, expected_chars: usize) -> bool {
+    std::thread::sleep(Duration::from_millis(80));
+    let fg_after = unsafe { GetForegroundWindow() };
+    if !fg_before.is_invalid() && fg_after != fg_before {
+        return false;
+    }
     if let Some(before_txt) = before {
-        std::thread::sleep(Duration::from_millis(80));
         if let Some(after_txt) = uia_focused_text() {
             if after_txt == before_txt {
+                return false;
+            }
+            let b_len = before_txt.chars().count();
+            let a_len = after_txt.chars().count();
+            if expected_chars >= 4 && a_len < b_len + (expected_chars / 2) {
                 return false;
             }
         }
     }
     true
+}
+
+/// 瞬间 Ctrl+V 整段粘贴并核验完整度：
+/// - keep_clipboard=true：写入剪贴板历史并粘贴，不恢复旧剪贴板
+/// - keep_clipboard=false：原子带 Ditto/Win+V 忽略标记粘贴，500ms 后同样隐身恢复原文本或原图片
+pub fn paste_verified(text: &str, keep_clipboard: bool) -> bool {
+    let fg_before = unsafe { GetForegroundWindow() };
+    let before = uia_focused_text();
+    let expected_chars = text.chars().count();
+
+    if keep_clipboard {
+        paste_keep(text);
+        return verify_delivery(fg_before, before, expected_chars);
+    }
+
+    let saved: Option<(u32, Vec<u8>)> = get_clipboard_raw(CF_UNICODETEXT)
+        .map(|d| (CF_UNICODETEXT, d))
+        .or_else(|| get_clipboard_raw(CF_DIB).map(|d| (CF_DIB, d)));
+
+    let utf16_bytes: Vec<u8> = text
+        .encode_utf16()
+        .chain(std::iter::once(0u16))
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+
+    if !set_clipboard_stealth(CF_UNICODETEXT, &utf16_bytes) {
+        type_text(text);
+        return verify_delivery(fg_before, before, expected_chars);
+    }
+
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    send(&[
+        key_input(0x11, 0, KEYBD_EVENT_FLAGS(0)),
+        key_input(0x56, 0, KEYBD_EVENT_FLAGS(0)),
+        key_input(0x56, 0, KEYEVENTF_KEYUP),
+        key_input(0x11, 0, KEYEVENTF_KEYUP),
+    ]);
+
+    let ok = verify_delivery(fg_before, before, expected_chars);
+
+    if let Some((fmt, raw)) = saved {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            if unsafe { GetClipboardSequenceNumber() } != seq {
+                return;
+            }
+            let _ = set_clipboard_stealth(fmt, &raw);
+        });
+    }
+    ok
+}
+
+/// 纯 SendInput 逐字上屏并核验窗口焦点与文本完整度；若中途被抢焦点或半截截断则返回 false 供调用方写剪贴板兜底
+pub fn type_text_verified(text: &str) -> bool {
+    let fg_before = unsafe { GetForegroundWindow() };
+    let before = uia_focused_text();
+    let expected_chars = text.chars().count();
+    type_text(text);
+    verify_delivery(fg_before, before, expected_chars)
 }
 
 /// 当前输入焦点的插入符屏幕坐标（物理像素）：先取 Win32 caret，再取 MSAA caret（Chromium 等）

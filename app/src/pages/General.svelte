@@ -53,15 +53,7 @@
 <h3>关于</h3>
 <div class="group">
   <div class="row">
-    <div class="lbl">VoiceKey {info.version}<small>{info.platform === "mac" ? "macOS" : "Windows"} · {info.arch}
-      {#if u.state === "available"} · 新版本 v{u.version} 可用{:else if u.state === "latest"} · 已是最新版本{:else if u.state === "error"} · 更新失败：{u.error}{/if}</small></div>
-    {#if u.state === "available"}
-      <button class="btn pri" onclick={() => call("update_install")}>更新并重启</button>
-    {:else if u.state === "downloading"}
-      <button class="btn" disabled>下载中 {u.progress ?? 0}%</button>
-    {:else}
-      <button class="btn" disabled={u.state === "checking"} onclick={() => call("update_check")}>{u.state === "checking" ? "检查中…" : "检查更新"}</button>
-    {/if}
+    <div class="lbl">VoiceKey {info.version} (定制版)<small>{info.platform === "mac" ? "macOS" : "Windows"} · {info.arch} · 已禁用官方自动更新</small></div>
   </div>
   <div class="row">
     <div class="lbl">重新运行首次引导</div>

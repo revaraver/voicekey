@@ -41,7 +41,7 @@ export interface Settings {
   jev: JevConfig; llm: LlmConfig; historyEnabled: boolean; historyLimit: number; stripPunctuation: boolean;
   forcePasteWithoutTarget: boolean; hudEnabled: boolean; hudMinimal: boolean; clipboardMode: "always" | "on_fail" | "on_success";
   stripTrailingEnabled: boolean; stripTrailingChars: string; hardwareAcceleration: boolean;
-  stripNewlines: boolean; newlineReplacement: string;
+  stripNewlines: boolean; newlineReplacement: string; inputMethod: "paste" | "type";
 }
 export interface HistoryEntry { text: string; ts: number; channel: Channel; delivered: boolean }
 export interface HistoryView { items: HistoryEntry[]; sel: number; enabled: boolean }

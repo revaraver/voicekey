@@ -558,19 +558,26 @@ fn deliver_text(app: &AppHandle, text: &str, ch: Channel) -> bool {
 }
 
 fn paste_or_copy(app: &AppHandle, text: &str, ch: Channel) -> bool {
-    let (force, clip_mode) = {
+    let (force, clip_mode, input_method) = {
         let state = app.state::<AppState>();
         let s = state.settings.read().unwrap();
-        (s.force_paste_without_target, s.clipboard_mode.clone())
+        (s.force_paste_without_target, s.clipboard_mode.clone(), s.input_method.clone())
     };
     let mut ok = should_paste(allow_text_input(pf::has_text_target(), pf::secure_input()), force);
     if ok {
-        if clip_mode == "always" || clip_mode == "on_success" {
-            pf::paste_keep(text);
+        let keep_clip = clip_mode == "always" || clip_mode == "on_success";
+        let delivered = if input_method == "type" {
+            if keep_clip {
+                pf::copy(text);
+            }
+            pf::type_text_verified(text)
         } else {
-            // on_fail: 纯 SendInput 打字并核验输入框文本是否真变化；未打进则自动兜底写入剪贴板
-            if !pf::type_text_verified(text) {
-                ok = false;
+            pf::paste_verified(text, keep_clip)
+        };
+        if !delivered {
+            ok = false;
+            if clip_mode != "on_success" {
+                // 核验发现被抢焦点或半截截断：普通写入剪贴板保底（同时自然取消 500ms 旧剪贴板恢复）
                 pf::copy(text);
                 ui::hud(app, "info", CLIPBOARD_HINT, ch);
                 ui::hud_hide(app, 2600);

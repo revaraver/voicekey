@@ -58,10 +58,17 @@
     <button class="sw" class:on={s.stripNewlines} onclick={() => save({ stripNewlines: !s.stripNewlines })} aria-label="替换换行符"></button>
   </div>
   <div class="row">
-    <div class="lbl">剪贴板保留策略<small>控制识别结果何时保留在系统剪贴板，防止焦点丢失导致内容蒸发</small></div>
-    <select class="sel" value={s.clipboardMode ?? "always"} onchange={(e) => save({ clipboardMode: e.currentTarget.value as "always" | "on_fail" | "on_success" })}>
+    <div class="lbl">上屏方式<small>瞬间粘贴极速整段上屏（已对 Ditto 与 Win+V 隐身），不易被抢焦点打断；若遇不支持 Ctrl+V 的窗口可切换逐字模拟</small></div>
+    <select class="sel" value={s.inputMethod ?? "paste"} onchange={(e) => save({ inputMethod: e.currentTarget.value as "paste" | "type" })}>
+      <option value="paste">瞬间粘贴（Ctrl+V，推荐）</option>
+      <option value="type">逐字模拟输入（SendInput）</option>
+    </select>
+  </div>
+  <div class="row">
+    <div class="lbl">剪贴板保留策略<small>控制识别结果何时保留在系统剪贴板，防止焦点丢失或被打断导致内容蒸发</small></div>
+    <select class="sel" value={s.clipboardMode ?? "on_fail"} onchange={(e) => save({ clipboardMode: e.currentTarget.value as "always" | "on_fail" | "on_success" })}>
       <option value="always">所有识别结果都写入剪贴板</option>
-      <option value="on_fail">仅未上屏（焦点丢失）时写入</option>
+      <option value="on_fail">仅未上屏（焦点丢失/截断）时写入</option>
       <option value="on_success">仅上屏成功时写入剪贴板</option>
     </select>
   </div>

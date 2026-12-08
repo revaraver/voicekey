@@ -245,6 +245,15 @@ pub fn paste_keep(text: &str) {
     }
 }
 
+pub fn paste_verified(text: &str, keep_clipboard: bool) -> bool {
+    if keep_clipboard {
+        paste_keep(text);
+    } else {
+        paste(text);
+    }
+    true
+}
+
 fn paste_inner(text: &str) {
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};

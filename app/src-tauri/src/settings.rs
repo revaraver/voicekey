@@ -192,6 +192,8 @@ pub struct Settings {
     pub strip_newlines: bool,
     /// 换行符替换内容（空字符串表示直接删除，可输入空格或其他符号）
     pub newline_replacement: String,
+    /// 上屏方式：paste（瞬间 Ctrl+V 粘贴，推荐） | type（逐字 SendInput 模拟输入）
+    pub input_method: String,
 }
 
 impl Default for Settings {
@@ -233,6 +235,7 @@ impl Default for Settings {
             hardware_acceleration: false,
             strip_newlines: true,
             newline_replacement: String::new(),
+            input_method: "paste".into(),
         }
     }
 }
