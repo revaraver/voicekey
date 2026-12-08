@@ -362,25 +362,32 @@ fn set_clipboard_stealth(fmt: u32, data: &[u8]) -> bool {
     }
 }
 
-fn verify_delivery(fg_before: HWND, before: Option<String>, expected_chars: usize) -> bool {
-    std::thread::sleep(Duration::from_millis(80));
-    let fg_after = unsafe { GetForegroundWindow() };
-    if !fg_before.is_invalid() && fg_after != fg_before {
-        return false;
-    }
-    if let Some(before_txt) = before {
+fn verify_delivery(fg_before: HWND, before: Option<String>, text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let tail_len = chars.len().min(6);
+    let tail: String = chars[chars.len().saturating_sub(tail_len)..].iter().collect();
+
+    // 轮询最多 240ms（每 40ms 查一次）：原生控件 40ms 秒过，Electron/Chromium 异步更新无障碍树也有充足时间
+    for _ in 0..6 {
+        std::thread::sleep(Duration::from_millis(40));
+        let fg_after = unsafe { GetForegroundWindow() };
+        if !fg_before.is_invalid() && fg_after != fg_before {
+            return false;
+        }
+        let Some(ref before_txt) = before else {
+            return true;
+        };
         if let Some(after_txt) = uia_focused_text() {
-            if after_txt == before_txt {
-                return false;
+            // 直接检测末尾片段是否已落入目标框（免疫 "Message input" 占位符消失或选区替换导致的长度差误判）
+            if !tail.is_empty() && after_txt.contains(&tail) {
+                return true;
             }
-            let b_len = before_txt.chars().count();
-            let a_len = after_txt.chars().count();
-            if expected_chars >= 4 && a_len < b_len + (expected_chars / 2) {
-                return false;
+            if after_txt != *before_txt && tail.is_empty() {
+                return true;
             }
         }
     }
-    true
+    false
 }
 
 /// 瞬间 Ctrl+V 整段粘贴并核验完整度：
@@ -389,11 +396,10 @@ fn verify_delivery(fg_before: HWND, before: Option<String>, expected_chars: usiz
 pub fn paste_verified(text: &str, keep_clipboard: bool) -> bool {
     let fg_before = unsafe { GetForegroundWindow() };
     let before = uia_focused_text();
-    let expected_chars = text.chars().count();
 
     if keep_clipboard {
         paste_keep(text);
-        return verify_delivery(fg_before, before, expected_chars);
+        return verify_delivery(fg_before, before, text);
     }
 
     let saved: Option<(u32, Vec<u8>)> = get_clipboard_raw(CF_UNICODETEXT)
@@ -408,7 +414,7 @@ pub fn paste_verified(text: &str, keep_clipboard: bool) -> bool {
 
     if !set_clipboard_stealth(CF_UNICODETEXT, &utf16_bytes) {
         type_text(text);
-        return verify_delivery(fg_before, before, expected_chars);
+        return verify_delivery(fg_before, before, text);
     }
 
     let seq = unsafe { GetClipboardSequenceNumber() };
@@ -419,7 +425,7 @@ pub fn paste_verified(text: &str, keep_clipboard: bool) -> bool {
         key_input(0x11, 0, KEYEVENTF_KEYUP),
     ]);
 
-    let ok = verify_delivery(fg_before, before, expected_chars);
+    let ok = verify_delivery(fg_before, before, text);
 
     if let Some((fmt, raw)) = saved {
         std::thread::spawn(move || {
@@ -437,9 +443,8 @@ pub fn paste_verified(text: &str, keep_clipboard: bool) -> bool {
 pub fn type_text_verified(text: &str) -> bool {
     let fg_before = unsafe { GetForegroundWindow() };
     let before = uia_focused_text();
-    let expected_chars = text.chars().count();
     type_text(text);
-    verify_delivery(fg_before, before, expected_chars)
+    verify_delivery(fg_before, before, text)
 }
 
 /// 当前输入焦点的插入符屏幕坐标（物理像素）：先取 Win32 caret，再取 MSAA caret（Chromium 等）
