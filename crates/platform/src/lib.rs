@@ -14,6 +14,27 @@ mod volume;
 pub use imp::{caret, copy, front_app, has_text_target, inject_key, paste, paste_keep, paste_verified, secure_input, start_hook, type_text, type_text_verified, FrontApp};
 pub use volume::OutputVolumeDucker;
 
+pub struct PasteReport {
+    pub delivered: bool,
+    pub clipboard: Option<std::time::Duration>,
+    pub fallback: bool,
+    pub failure: Option<&'static str>,
+}
+
+#[cfg(windows)]
+pub use win::{copy_checked, paste_measured, process_memory, renew_keyboard_listener, start_hook_monitored};
+
+#[cfg(target_os = "macos")]
+pub fn paste_measured(text: &str, keep: bool) -> PasteReport {
+    PasteReport { delivered: paste_verified(text, keep), clipboard: None, fallback: false, failure: None }
+}
+
+#[cfg(target_os = "macos")]
+pub fn copy_checked(text: &str) -> bool {
+    copy(text);
+    true
+}
+
 pub const CTRL: u8 = 1;
 pub const ALT: u8 = 2;
 pub const SHIFT: u8 = 4;

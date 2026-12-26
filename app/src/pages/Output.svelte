@@ -8,8 +8,12 @@
 <div class="sub">识别结果如何进入输入框。</div>
 <div class="group">
   <div class="row">
-    <div class="lbl">边说边上屏<small>{all ? "「多渠道」模式下需先挑选结果，此项不可用" : "识别中的文字实时打到光标处，结束后按定稿修正；关闭后改为结束时一次性粘贴"}</small></div>
+    <div class="lbl">边说边上屏<small>{all ? "「多渠道」模式下需先挑选结果，此项不可用" : "识别中的文字实时打到光标处，结束后按定稿修正；关闭后改为结束时一次性上屏"}</small></div>
     <button class="sw" class:on={s.streaming} disabled={all} onclick={() => save({ streaming: !s.streaming })} aria-label="边说边上屏"></button>
+  </div>
+  <div class="row">
+    <div class="lbl">等待最终整理<small>{all ? "多渠道模式会等待候选结果。" : s.streaming ? "边说边上屏时会按定稿修正文字。" : "停录后会先识别完全部录音。关闭时使用识别原文，开启时额外等待微信云端的整理稿。"}</small></div>
+    <button class="sw" class:on={all || s.streaming || s.waitForFinal} disabled={all || s.streaming} onclick={() => save({ waitForFinal: !s.waitForFinal })} aria-label="等待最终整理" aria-pressed={all || s.streaming || s.waitForFinal}></button>
   </div>
   <div class="row">
     <div class="lbl">显示底部悬浮窗<small>录音和识别时在屏幕底部显示状态胶囊；关闭后彻底隐藏</small></div>

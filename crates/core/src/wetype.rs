@@ -50,13 +50,14 @@ struct Upload<'a> {
     seq: u64,
     text: String,
     polished: String,
+    recognized: bool,
     partial: &'a Partial,
 }
 
 impl Upload<'_> {
     async fn send(&mut self, opus: Option<&[u8]>, seq: u64, is_end: bool) -> Result<()> {
         let pkt = VoicePacket { voice_id: &self.voice_id, opus, seq, total: self.total, is_end };
-        let (text, polished) = match self.c.voice(&pkt).await {
+        let (text, polished, recognized) = match self.c.voice(&pkt).await {
             Ok(r) => r,
             Err(e) if !self.reused => return Err(e),
             Err(_) => {
@@ -65,6 +66,7 @@ impl Upload<'_> {
             }
         };
         self.reused = false;
+        self.recognized |= is_end && recognized;
         if !text.is_empty() {
             (self.partial)(&text);
             self.text = text;
@@ -91,6 +93,25 @@ impl Upload<'_> {
     }
 }
 
+// The end packet can still return an incomplete transcript. Field 5 becomes 1
+// when ASR finishes, independently of the optional polished text (field 14).
+fn needs_poll(wait_for_final: bool, polls: usize, recognized: bool, polished: &str) -> bool {
+    !recognized || (wait_for_final && polls < 8 && polished.is_empty())
+}
+
+#[cfg(test)]
+#[test]
+fn raw_mode_waits_for_asr_and_only_skips_polishing() {
+    assert!(needs_poll(false, 0, false, ""));
+    assert!(needs_poll(false, 8, false, ""));
+    assert!(needs_poll(false, 1, false, "提前到达的整理稿"));
+    assert!(!needs_poll(false, 0, true, ""));
+    assert!(!needs_poll(false, 1, true, ""));
+    assert!(needs_poll(true, 7, true, ""));
+    assert!(!needs_poll(true, 8, true, ""));
+    assert!(!needs_poll(true, 1, true, "整理稿"));
+}
+
 #[async_trait::async_trait]
 impl Engine for WeTypeEngine {
     async fn prewarm(&self) {
@@ -101,13 +122,17 @@ impl Engine for WeTypeEngine {
     }
 
     async fn run(&self, audio: Audio, partial: Partial) -> Result<String> {
-        let mut audio = crate::audio::lead(audio);
+        self.run_with_options(audio, partial, true).await
+    }
+
+    async fn run_with_options(&self, audio: Audio, partial: Partial, wait_for_final: bool) -> Result<String> {
+        let mut audio = crate::audio::batched_lead(audio, PACKETS_PER_REQUEST);
         let (c, reused) = self.take().await?;
         let mut up = Upload {
             c, reused,
             voice_id: uuid::Uuid::new_v4().simple().to_string(),
             total: 0, seq: 0, text: String::new(), polished: String::new(),
-            partial: &partial,
+            recognized: false, partial: &partial,
         };
         let mut enc = opus::Opus::new(opus::AUDIO, 64000, 9)?;
         let mut packets: Vec<Vec<u8>> = Vec::new();
@@ -119,20 +144,44 @@ impl Engine for WeTypeEngine {
             }
         }
         up.upload(&packets, true).await?;
-        // 松手后以空包轮询整理过的定稿，实测首轮即返回
-        for _ in 0..8 {
-            if !up.polished.is_empty() {
-                break;
+        let mut polls = 0;
+        // Bound standalone Engine calls as well as the controller's normal 15s timeout.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while needs_poll(wait_for_final, polls, up.recognized, &up.polished) {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                up.send(None, 0, true).await?;
+                polls += 1;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            up.send(None, 0, true).await?;
+            Ok::<_, anyhow::Error>(())
+        }).await.map_err(|_| anyhow!("微信语音识别超时"))??;
+        let use_polished = !up.polished.is_empty() && (wait_for_final || up.text.trim().is_empty());
+        if let Some(probe) = crate::timing::Probe::current() {
+            probe.finalization(up.recognized, polls, use_polished);
         }
-        let text = if up.polished.is_empty() { std::mem::take(&mut up.text) } else { std::mem::take(&mut up.polished) };
         *self.client.lock().await = Some(up.c);
-        Ok(text)
+        Ok(if use_polished { up.polished } else { up.text })
     }
 }
 
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "真网用例：用项目示例录音验证微信原文与整理模式"]
+async fn sample_waits_for_recognition_in_both_modes() {
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ios/Resources/sample.wav");
+    let engine = WeTypeEngine::default();
+    for wait in [false, true] {
+        let audio = crate::audio::file_frames(sample, true).unwrap();
+        let probe = crate::timing::Probe::default();
+        let result = probe.scope(engine.run_with_options(audio, Box::new(|_| {}), wait)).await.unwrap();
+        let s = probe.snapshot();
+        let eof = s.eof.unwrap();
+        println!("wait={wait} audio_ms={} after_eof_ms={} polls={:?} complete={:?} polished={:?} chars={}",
+            s.audio_ms, eof.elapsed().as_millis(), s.end_polls, s.asr_complete, s.used_polished, result.chars().count());
+        assert_eq!(s.asr_complete, Some(true));
+        assert!(result.contains("天气"));
+        if !wait { assert_eq!(s.used_polished, Some(false)); }
+    }
+}
 struct VoicePacket<'a> {
     voice_id: &'a str,
     opus: Option<&'a [u8]>,
@@ -238,7 +287,7 @@ impl Client {
         Ok(())
     }
 
-    async fn voice(&mut self, p: &VoicePacket<'_>) -> Result<(String, String)> {
+    async fn voice(&mut self, p: &VoicePacket<'_>) -> Result<(String, String, bool)> {
         let mut inner = PBuf::new().s(2, p.voice_id);
         if let Some(o) = p.opus.filter(|o| !o.is_empty()) {
             inner = inner.b(4, o);
@@ -264,7 +313,7 @@ impl Client {
         }
         let top = pb::parse(&plain)?;
         let f = pb::parse(top.bytes(1).unwrap_or(&plain))?;
-        Ok((f.string(4).unwrap_or_default(), f.string(14).unwrap_or_default()))
+        Ok((f.string(4).unwrap_or_default(), f.string(14).unwrap_or_default(), f.varint(5) == Some(1)))
     }
 
     async fn request(&mut self, path: &str, body: Vec<u8>, cmd: u64, token: &str) -> Result<Vec<u8>> {

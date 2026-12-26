@@ -39,14 +39,17 @@ pub struct LocalEngine {
 #[async_trait::async_trait]
 impl Engine for LocalEngine {
     async fn run(&self, mut audio: Audio, partial: Partial) -> Result<String> {
+        let probe = voicekey_core::timing::Probe::current();
         let dir = self.dir.clone();
         tokio::task::spawn_blocking(move || {
             let mut s = Stream::new(load(&dir)?);
             let mut last = String::new();
             let (mut done, mut cost) = (Instant::now(), Duration::ZERO);
             while let Some(f) = audio.blocking_recv() {
+                if let Some(p) = &probe { p.consumed(Some(&f)); }
                 s.push(&f);
                 while let Ok(f) = audio.try_recv() {
+                    if let Some(p) = &probe { p.consumed(Some(&f)); }
                     s.push(&f);
                 }
                 if s.fresh() >= PARTIAL_EVERY && done.elapsed() >= cost * 3 {
@@ -59,6 +62,7 @@ impl Engine for LocalEngine {
                     }
                 }
             }
+            if let Some(p) = &probe { p.consumed(None); }
             Ok(s.finish())
         })
         .await?

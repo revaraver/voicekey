@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod controller;
+mod diagnostics;
 mod history;
 mod hotkey;
 mod login;
@@ -97,6 +98,9 @@ pub fn tray_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
             let st = app.state::<AppState>();
             let p = !st.hk.paused.load(Ordering::Relaxed);
             st.hk.paused.store(p, Ordering::Relaxed);
+            diagnostics::hotkey(if p { "paused" } else { "resumed" });
+            #[cfg(windows)]
+            if !p { pf::renew_keyboard_listener(); }
             let s = st.settings.read().unwrap().clone();
             ui::refresh_tray(app, &s, p);
         }
@@ -168,6 +172,12 @@ fn set_settings(app: AppHandle, mut settings: Settings) {
 #[tauri::command]
 fn perm_status() -> serde_json::Value {
     perms()
+}
+
+#[tauri::command]
+fn hud_frame(app: AppHandle, id: u64, sent: u64) {
+    let elapsed = diagnostics::clock_ms().saturating_sub(sent);
+    send(&app, Msg::HudFrame { id, elapsed });
 }
 
 #[tauri::command]
@@ -344,7 +354,7 @@ fn main() {
             pick_choose, pick_choose_final, pick_key, pick_resize, compare_toggle, meter, open_url, model_download,
             update_check, update_install, jev_test, llm_test, llm_check_url, llm_preview_prompt,
             preview_sound, list_sounds, restart_app,
-            account_save, account_login, account_logout, get_recognition_history, clear_recognition_history
+            account_save, account_login, account_logout, get_recognition_history, clear_recognition_history, hud_frame
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -362,6 +372,7 @@ fn main() {
                 }
             });
             let handle = app.handle().clone();
+            diagnostics::init();
             controller::spawn(handle.clone(), qwen, rx);
             let audio_tx = handle.state::<AppState>().tx.clone();
             voicekey_core::audio::watch_microphones(move |mics| {

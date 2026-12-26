@@ -1,4 +1,5 @@
 //! 会话编排：快捷键 → 录音 → 识别 → 上屏；「全部」模式流式候选面板；设置页渠道对比
+use crate::diagnostics::{self, Output, Session};
 use crate::hotkey::{HotEvent, Shared};
 use crate::settings::{Channel, Settings};
 use crate::sound::SoundEvent;
@@ -19,8 +20,9 @@ use voicekey_platform::{self as pf, Special, Typer};
 pub enum Msg {
     Hot(HotEvent),
     Level(f32),
-    Partial { gen: u64, ch: Channel, seg: usize, text: String },
-    Done { gen: u64, ch: Channel, seg: usize, res: Result<String, String> },
+    HudFrame { id: u64, elapsed: u64 },
+    Partial { gen: u64, ch: Channel, seg: usize, at: Instant, text: String },
+    Done { gen: u64, ch: Channel, seg: usize, at: Instant, res: Result<String, String> },
     Timeout { token: u64 },
     PickGrace { gen: u64, token: u64 },
     Flush,
@@ -360,6 +362,8 @@ pub struct Ctl {
     meter_enabled: bool,
     volume_ducking: pf::OutputVolumeDucker,
     tasks: Vec<JoinHandle<()>>,
+    trace: Session,
+    wait_for_final: bool,
     gen: u64,
     timeout_token: u64,
     mode: Mode,
@@ -443,6 +447,8 @@ pub fn spawn(app: AppHandle, qwen: Arc<QwenEngine>, rx: UnboundedReceiver<Msg>) 
         meter_enabled: false,
         volume_ducking: pf::OutputVolumeDucker::new(volume_fraction),
         tasks: Vec::new(),
+        trace: Session::default(),
+        wait_for_final: false,
         gen: 0,
         timeout_token: 0,
         mode: Mode::Idle,
@@ -529,7 +535,7 @@ fn output_text(
 }
 
 /// 能输入（或开启强制上屏）就粘贴；否则只写剪贴板，并用和 insert() 相同的浮层提示。结果同时记入识别历史。
-fn deliver_text(app: &AppHandle, text: &str, ch: Channel) -> bool {
+fn deliver_text(app: &AppHandle, text: &str, ch: Channel, trace: Output) -> bool {
     let (strip, strip_newlines, newline_replacement, strip_trailing_enabled, strip_trailing_chars) = {
         let state = app.state::<AppState>();
         let s = state.settings.read().unwrap();
@@ -550,44 +556,73 @@ fn deliver_text(app: &AppHandle, text: &str, ch: Channel) -> bool {
         text.to_owned(),
     );
     if text.is_empty() {
+        trace.delivery(ch, "filtered_empty", 0, false, Instant::now(), None, None);
         return false;
     }
-    let ok = paste_or_copy(app, text, ch);
+    let ok = paste_or_copy(app, text, ch, trace);
     crate::history::record(app, text, ch, ok);
     ok
 }
 
-fn paste_or_copy(app: &AppHandle, text: &str, ch: Channel) -> bool {
+fn paste_or_copy(app: &AppHandle, text: &str, ch: Channel, trace: Output) -> bool {
     let (force, clip_mode, input_method) = {
         let state = app.state::<AppState>();
         let s = state.settings.read().unwrap();
         (s.force_paste_without_target, s.clipboard_mode.clone(), s.input_method.clone())
     };
+    let started = Instant::now();
     let mut ok = should_paste(allow_text_input(pf::has_text_target(), pf::secure_input()), force);
+    let focus = started.elapsed();
+    let mut method = "no_target";
+    let mut clipboard = None;
+    let mut failure = None;
     if ok {
         let keep_clip = clip_mode == "always" || clip_mode == "on_success";
         let delivered = if input_method == "type" {
+            method = "type";
             if keep_clip {
+                let t = Instant::now();
                 pf::copy(text);
+                clipboard = Some(t.elapsed());
             }
             pf::type_text_verified(text)
         } else {
-            pf::paste_verified(text, keep_clip)
+            let report = pf::paste_measured(text, keep_clip);
+            clipboard = report.clipboard;
+            method = if report.fallback { "type_fallback" } else { "paste" };
+            failure = report.failure;
+            report.delivered
         };
         if !delivered {
             ok = false;
-            if clip_mode != "on_success" {
-                // 核验发现被抢焦点或半截截断：普通写入剪贴板保底（同时自然取消 500ms 旧剪贴板恢复）
-                pf::copy(text);
-                ui::hud(app, "info", CLIPBOARD_HINT, ch);
-                ui::hud_hide(app, 2600);
-            }
+            let reason = failure.unwrap_or("type_check_failed");
+            // Do not replace a newer user copy, and never retry a possibly successful paste.
+            let backup = if clip_mode == "on_success" || reason == "clipboard_changed" {
+                None
+            } else {
+                Some(pf::copy_checked(text))
+            };
+            trace.paste_issue(ch, reason, backup);
+            let hint = match (reason, backup) {
+                ("lone_v", Some(true)) => "疑似只输入了 V，原文已复制，请检查后粘贴",
+                ("shortcut_held" | "key_conflict", Some(true)) => "快捷键未松开，原文已复制，请松开后粘贴",
+                (_, Some(true)) => "未能确认上屏，原文已复制，请检查后粘贴",
+                (_, Some(false)) => "未能确认上屏，剪贴板写入失败，请检查识别历史",
+                ("clipboard_changed", None) => "剪贴板已变化，已停止粘贴，请检查识别历史",
+                (_, None) => "未能确认上屏，请检查识别历史",
+            };
+            ui::hud(app, "info", hint, ch);
+            ui::hud_hide(app, 3200);
         }
     } else if clip_mode != "on_success" {
+        method = "copy_only";
+        let t = Instant::now();
         pf::copy(text);
+        clipboard = Some(t.elapsed());
         ui::hud(app, "info", CLIPBOARD_HINT, ch);
         ui::hud_hide(app, 2600);
     }
+    trace.delivery(ch, method, text.chars().count(), ok, started, Some(focus), clipboard);
     ok
 }
 
@@ -633,12 +668,25 @@ impl Ctl {
     fn handle(&mut self, m: Msg) {
         match m {
             Msg::Hot(e) => self.hot(e),
+            Msg::HudFrame { id, elapsed } => self.trace.hud_ack(id, elapsed),
             Msg::Level(v) => {
                 let _ = self.app.emit("level", v);
                 self.check_silence(v);
             }
-            Msg::Partial { gen, ch, seg, text } if gen == self.gen => self.partial(ch, seg, text),
-            Msg::Done { gen, ch, seg, res } if gen == self.gen => self.done(ch, seg, res),
+            Msg::Partial { gen, ch, seg, at, text } if gen == self.gen => {
+                let received = Instant::now();
+                self.partial(ch, seg, at, text);
+                self.trace.partial(ch, seg, at, received);
+            }
+            Msg::Done { gen, ch, seg, at, res } if gen == self.gen => {
+                let status = match &res {
+                    Err(_) => "error",
+                    Ok(t) if t.is_empty() => "empty",
+                    Ok(_) => "ok",
+                };
+                self.trace.finish(ch, seg, at, status, res.as_ref().ok().map(|t| t.chars().count()));
+                self.done(ch, seg, res);
+            }
             Msg::Timeout { token } if token == self.timeout_token && self.mode != Mode::Idle => {
                 if self.mode == Mode::Pick && self.rows.iter().any(|r| r.state == RowState::Final) {
                     self.advance_pick();
@@ -745,7 +793,15 @@ impl Ctl {
                     self.end()
                 }
             }
+            HotEvent::Debounced => diagnostics::hotkey("debounced"),
             HotEvent::Tap => {
+                diagnostics::hotkey(match self.mode {
+                    Mode::Compare => "tap_compare_ignored",
+                    _ if self.recording => "tap_stop",
+                    Mode::Single(_) => "tap_waiting_ignored",
+                    Mode::Pick => "tap_resume",
+                    Mode::Idle => "tap_start",
+                });
                 if self.mode == Mode::Compare {
                     return;
                 }
@@ -808,6 +864,7 @@ impl Ctl {
             }) {
                 Ok(v) => v,
                 Err(e) => {
+                    diagnostics::recorder_error();
                     ui::hud_error(&self.app, &format!("{e:#}"));
                     crate::sound::play(&self.app, SoundEvent::Error);
                     return None;
@@ -924,7 +981,9 @@ impl Ctl {
         self.auto_stop = false;
         // 先发恢复意图；若此时还在淡入/淡出，worker 会从当前实际音量平滑反向，而不是排队跑完整段动画。
         self.volume_ducking.set_active(false);
-        self.stopped_at = Some(Instant::now());
+        let now = Instant::now();
+        self.stopped_at = Some(now);
+        self.trace.stop(now);
         if let Some(mut r) = self.recorder.take() {
             r.stop();
         }
@@ -959,13 +1018,15 @@ impl Ctl {
     fn spawn_engine(&mut self, ch: Channel, seg: usize, audio: voicekey_core::Audio) {
         let Some(engine) = self.engines.get(&ch).cloned() else { return };
         let (gen, tx) = (self.gen, self.tx.clone());
+        let probe = self.trace.engine(ch, seg);
+        let wait_for_final = self.wait_for_final || !matches!(self.mode, Mode::Single(_));
         self.tasks.push(tauri::async_runtime::spawn(async move {
             let ptx = tx.clone();
             let partial = Box::new(move |t: &str| {
-                let _ = ptx.send(Msg::Partial { gen, ch, seg, text: t.to_string() });
+                let _ = ptx.send(Msg::Partial { gen, ch, seg, at: Instant::now(), text: t.to_string() });
             });
-            let res = engine.run(audio, partial).await.map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::Done { gen, ch, seg, res });
+            let res = probe.scope(engine.run_with_options(audio, partial, wait_for_final)).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Done { gen, ch, seg, at: Instant::now(), res });
         }));
     }
 
@@ -981,6 +1042,9 @@ impl Ctl {
         self.auto_stop = auto_stop;
         self.gen += 1;
         self.mode = Mode::Single(s.channel);
+        // Native streaming still needs the provider's final correction at the caret.
+        self.wait_for_final = s.wait_for_final || s.streaming;
+        self.trace.begin("single");
         // 没有可输入焦点，或安全输入（密码框）时不边说边打：退格和字符都会进到前台。结束时改走 deliver_text。
         self.typer = (s.streaming && allow_text_input(pf::has_text_target(), pf::secure_input())).then(Typer::default);
         self.segs = Segments::default();
@@ -997,6 +1061,7 @@ impl Ctl {
         let Some(audio) = self.start_recorder() else { return };
         self.auto_stop = auto_stop;
         self.timeout_token += 1;
+        self.trace.begin("resume");
         if let Mode::Single(ch) = self.mode {
             let seg = self.segs.start();
             self.hud_single(ch);
@@ -1025,9 +1090,12 @@ impl Ctl {
         self.emit_rows();
     }
 
-    fn hud_single(&self, ch: Channel) {
-        let text = if self.settings.read().unwrap().live_text { self.segs.text() } else { String::new() };
-        ui::hud(&self.app, if self.recording { "listen" } else { "wait" }, &text, ch);
+    fn hud_single(&mut self, ch: Channel) {
+        let settings = self.settings.read().unwrap();
+        let text = if settings.live_text { self.segs.text() } else { String::new() };
+        let sample = if settings.hud_enabled && !text.is_empty() { self.trace.hud_sample() } else { None };
+        drop(settings);
+        ui::hud_preview(&self.app, if self.recording { "listen" } else { "wait" }, &text, ch, sample);
     }
 
     fn begin_multi(&mut self, mode: Mode, mut channels: Vec<Channel>, auto_stop: bool) {
@@ -1038,6 +1106,7 @@ impl Ctl {
         }
         self.auto_stop = auto_stop;
         self.gen += 1;
+        self.trace.begin(if mode == Mode::Pick { "pick" } else { "compare" });
         self.mode = mode;
         self.sel = 0;
         self.user_picked = false;
@@ -1101,11 +1170,12 @@ impl Ctl {
         }));
     }
 
-    fn partial(&mut self, ch: Channel, seg: usize, text: String) {
+    fn partial(&mut self, ch: Channel, seg: usize, at: Instant, text: String) {
         match self.mode {
             Mode::Single(_) => {
                 let Some(changed) = self.segs.partial(seg, text) else { return };
                 if changed {
+                    self.trace.changed(ch, seg, at);
                     self.speaking();
                 }
                 if self.typer.is_some() {
@@ -1124,6 +1194,7 @@ impl Ctl {
                     if let Some(changed) = self.row_segs[i].partial(seg, text) {
                         self.rows[i].text = self.row_segs[i].text();
                         if changed {
+                            self.trace.changed(ch, seg, at);
                             self.speaking();
                         }
                     }
@@ -1136,7 +1207,7 @@ impl Ctl {
 
     /// 上屏：焦点接受文本就粘贴；没有输入框（或安全输入）时只写剪贴板并提示，避免整段文字丢失
     fn insert(&self, text: &str, ch: Channel) -> bool {
-        deliver_text(&self.app, text, ch)
+        deliver_text(&self.app, text, ch, self.trace.output)
     }
 
     fn done(&mut self, ch: Channel, seg: usize, res: Result<String, String>) {
@@ -1159,11 +1230,13 @@ impl Ctl {
                 let error = self.segs.error.take();
                 let streamed = typer.is_some();
                 if let Some(mut t) = typer {
+                    let started = Instant::now();
                     // 定稿可能与流式结果不同（数字/标点整理），按差异修正；之后到达的迟到片段丢弃
                     if !text.is_empty() {
                         t.update(&shown);
                     }
                     t.finish();
+                    self.trace.output.delivery(ch, "stream_finish", shown.chars().count(), true, started, None, None);
                     crate::history::record(&self.app, &shown, ch, true);
                 }
                 if let Some(e) = error {
@@ -1285,7 +1358,8 @@ impl Ctl {
             self.play_after_restore(SoundEvent::Processing);
         }
         match self.mode {
-            Mode::Single(ch) => ui::hud(&self.app, "wait", "", ch),
+            // 停录只关闭采集。引擎仍需读完队列和尾帧，收到识别结果后由 Msg::Done 统一上屏。
+            Mode::Single(ch) => self.hud_single(ch),
             Mode::Pick | Mode::Compare => {
                 self.released_at = Some(Instant::now());
                 for r in &mut self.rows {
@@ -1318,7 +1392,7 @@ impl Ctl {
             Mode::Pick => self.rows.get(self.sel).map(|r| r.text.clone()).unwrap_or_default(),
             Mode::Compare | Mode::Idle => String::new(),
         };
-        self.cancel();
+        self.cancel(if message.is_some() { "timeout" } else { "cancelled" });
         // 超时等异常打断发失败音；用户取消（message 为 None）保持安静
         if message.is_some() {
             self.play_after_restore(SoundEvent::Error);
@@ -1350,10 +1424,11 @@ impl Ctl {
             if mode == Mode::Pick {
                 let text = partial.clone();
                 let ch = self.rows.get(self.sel).map(|r| r.channel).unwrap_or(self.settings().channel);
+                let trace = self.trace.output;
                 let app = self.app.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(80)).await;
-                    deliver_text(&app, &text, ch);
+                    deliver_text(&app, &text, ch, trace);
                 });
             } else if let Mode::Single(ch) = mode {
                 self.insert(&partial, ch);
@@ -1366,7 +1441,7 @@ impl Ctl {
         }
     }
 
-    fn cancel(&mut self) {
+    fn cancel(&mut self, reason: &'static str) {
         self.gen += 1;
         self.timeout_token += 1;
         self.pick.reset();
@@ -1384,6 +1459,7 @@ impl Ctl {
         self.sel_final = false;
         self.finalized = None;
         self.stop_recording();
+        self.trace.close(reason);
         if let Some(mut t) = self.typer.take() {
             t.finish();
         }
@@ -1480,13 +1556,14 @@ impl Ctl {
         let front = self.front.take();
         let app = self.app.clone();
         let text = f.text;
-        self.cancel();
+        self.cancel("choose_final");
+        let trace = self.trace.output;
         tauri::async_runtime::spawn(async move {
             if let Some(f) = front {
                 f.activate();
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
-            deliver_text(&app, &text, ch);
+            deliver_text(&app, &text, ch, trace);
         });
     }
 
@@ -1495,13 +1572,14 @@ impl Ctl {
         let Some(entry) = self.history.as_ref().and_then(|h| h.items.get(i)).cloned() else { return };
         let front = self.front.take();
         let app = self.app.clone();
-        self.cancel();
+        self.cancel("choose_history");
+        let trace = self.trace.output;
         tauri::async_runtime::spawn(async move {
             if let Some(f) = front {
                 f.activate();
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
-            paste_or_copy(&app, &entry.text, entry.channel);
+            paste_or_copy(&app, &entry.text, entry.channel, trace);
         });
     }
 
@@ -1531,13 +1609,14 @@ impl Ctl {
         });
         let front = self.front.take();
         let app = self.app.clone();
-        self.cancel();
+        self.cancel("choose");
+        let trace = self.trace.output;
         tauri::async_runtime::spawn(async move {
             if let Some(f) = front {
                 f.activate();
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
-            deliver_text(&app, &text, ch);
+            deliver_text(&app, &text, ch, trace);
         });
     }
 
@@ -2094,6 +2173,20 @@ mod tests {
         streamed.partial(c, "已上屏".into());
         streamed.done(c, Ok(String::new()), true);
         assert_eq!(streamed.text(), "已上屏");
+    }
+
+    #[test]
+    fn preview_is_not_a_completed_segment() {
+        let mut segs = super::Segments::default();
+        let seg = segs.start();
+        segs.partial(seg, "请保留".into());
+        assert!(!segs.finished());
+        segs.partial(seg, "请保留最后".into());
+        assert!(!segs.finished());
+        segs.done(seg, Ok("请保留最后一个字".into()), false);
+        assert!(segs.finished());
+        assert!(segs.partial(seg, "迟到的预览".into()).is_none());
+        assert_eq!(segs.text(), "请保留最后一个字");
     }
 
     #[test]

@@ -2,7 +2,8 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
+    # Windows 定制版单独打包，不触发需要上游签名的多平台发布。
+    tags: ['v*', '!v*-custom']
   workflow_dispatch:
 
 permissions:

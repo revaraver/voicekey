@@ -249,7 +249,7 @@ impl Engine for OfflineEngine {
         let r: Result<String> = async {
             let (mut pcm, mut last) = (Vec::<u8>::new(), String::new());
             loop {
-                let frame = audio.recv().await;
+                let frame = voicekey_core::timing::recv(&mut audio).await;
                 if let Some(f) = &frame {
                     pcm.extend(f.iter().flat_map(|s| s.to_le_bytes()));
                 }

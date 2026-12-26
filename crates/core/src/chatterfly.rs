@@ -166,7 +166,7 @@ impl Engine for ChatterflyEngine {
         loop {
             tokio::select! {
                 biased;
-                frame = audio.recv(), if !closed => match frame {
+                frame = crate::timing::recv(&mut audio), if !closed => match frame {
                     Some(pcm) => {
                         let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
                         sent += pcm.len();

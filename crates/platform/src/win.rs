@@ -1,8 +1,10 @@
 use crate::volume::{OutputVolumeSnapshot, OutputVolumeValue};
 use crate::{HookFn, KeyEvent, KeyKind, MicStatus, Rect, ALT, CTRL, META, MOUSE_BASE, SHIFT};
-use arboard::SetExtWindows;
+use crate::PasteReport;
+mod chord;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Threading::{
@@ -28,7 +30,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MAPVK_VK_TO_CHAR, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -36,8 +38,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId,
     SetForegroundWindow, SetWindowsHookExW, TranslateMessage, GUITHREADINFO, HC_ACTION, KBDLLHOOKSTRUCT, MSG,
     MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN,
-    WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, SetTimer, UnhookWindowsHookEx, WM_TIMER,
 };
+
+/// Private commit, resident working set (bytes), and handle count for this process only.
+pub fn process_memory() -> Option<(usize, usize, u32)> {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX { cb: size, ..Default::default() };
+    let mut handles = 0;
+    unsafe {
+        let process = GetCurrentProcess();
+        GetProcessMemoryInfo(process, std::ptr::addr_of_mut!(counters).cast(), size).ok()?;
+        GetProcessHandleCount(process, &mut handles).ok()?;
+    }
+    Some((counters.PrivateUsage, counters.WorkingSetSize, handles))
+}
 
 /// 自己注入的事件打标记（dwExtraInfo），钩子里跳过
 const MAGIC: usize = 0x564B_4559;
@@ -49,9 +66,11 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State { hook: None, down: [false; 256] });
 
+const MODIFIERS: [([usize; 2], u8); 4] = [([0xA2, 0xA3], CTRL), ([0xA4, 0xA5], ALT), ([0xA0, 0xA1], SHIFT), ([0x5B, 0x5C], META)];
+
 fn mods(down: &[bool; 256]) -> u8 {
     let mut m = 0;
-    for (vks, b) in [([0xA2, 0xA3], CTRL), ([0xA4, 0xA5], ALT), ([0xA0, 0xA1], SHIFT), ([0x5B, 0x5C], META)] {
+    for (vks, b) in MODIFIERS {
         if vks.iter().any(|&v| down[v]) {
             m |= b;
         }
@@ -116,20 +135,120 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 }
 
 pub fn start_hook(f: HookFn) {
+    start_hook_monitored(f, || 0, || {}, |_| {});
+}
+
+// The tray runs on a different thread. Only the message pump owns the HHOOK.
+static RENEW_KEYBOARD: AtomicBool = AtomicBool::new(false);
+
+pub fn renew_keyboard_listener() {
+    RENEW_KEYBOARD.store(true, Ordering::Release);
+}
+
+// Only compare modifier masks on the hook's own message thread. GetAsyncKeyState
+// is not yet updated inside the low-level callback. Never replay or inject keys.
+#[derive(Default)]
+struct ModifierCheck {
+    previous: Option<(u8, u8)>,
+}
+
+impl ModifierCheck {
+    fn confirmed(&mut self, tracked: u8, physical: u8, target: u8) -> bool {
+        let mismatch = tracked != physical && (physical == 0 || physical == target);
+        let sample = mismatch.then_some((tracked, physical));
+        let confirmed = sample.is_some() && sample == self.previous;
+        self.previous = sample;
+        confirmed
+    }
+}
+
+pub fn start_hook_monitored(
+    f: HookFn,
+    tap_mask: impl Fn() -> u8 + Send + 'static,
+    reset: impl Fn() + Send + 'static,
+    report: fn(&'static str),
+) {
     STATE.lock().unwrap().hook = Some(f);
-    std::thread::spawn(|| unsafe {
+    std::thread::spawn(move || unsafe {
         let module = GetModuleHandleW(None).ok();
-        if SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_proc), module.map(Into::into), 0).is_err() {
-            return;
-        }
-        // 鼠标钩子失败不影响键盘快捷键
-        let _ = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module.map(Into::into), 0);
+        let install = || SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_proc), module.map(Into::into), 0);
+        let mut keyboard = install().ok();
+        report(if keyboard.is_some() { "listener_ready" } else { "listener_failed" });
+        let _mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module.map(Into::into), 0);
+        let timer = SetTimer(None, 0, 50, None);
+        if timer == 0 { report("monitor_failed"); }
+        let mut check = ModifierCheck::default();
+        let mut next_retry = Instant::now();
+        let mut repaired = false;
+        let mut renew_pending = false;
+        let mut clear_when_idle = false;
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if msg.message == WM_TIMER && msg.wParam.0 == timer {
+                if RENEW_KEYBOARD.swap(false, Ordering::AcqRel) {
+                    renew_pending = true;
+                    next_retry = Instant::now();
+                    clear_when_idle = true;
+                }
+                let target = tap_mask();
+                let tracked = mods(&STATE.lock().unwrap().down);
+                let mut physical = 0;
+                if target != 0 || tracked != 0 || clear_when_idle {
+                    for (vks, flag) in MODIFIERS {
+                        if vks.iter().any(|&vk| GetAsyncKeyState(vk as i32) < 0) { physical |= flag; }
+                    }
+                }
+                if physical == 0 { repaired = false; }
+                let mismatch = check.confirmed(tracked, physical, target);
+                if physical == 0 && (mismatch || clear_when_idle) {
+                    clear_when_idle = false;
+                    let mut state = STATE.lock().unwrap();
+                    for (vks, _) in MODIFIERS {
+                        for vk in vks { state.down[vk] = false; }
+                    }
+                    drop(state);
+                    reset();
+                    if mismatch { report("modifier_reset"); }
+                }
+                // A complete configured chord seen by Windows but missing from the
+                // hook is evidence to renew the listener. Never trigger a late tap.
+                // A quick press may be visible on only one tick. Reinstall even then
+                // if no modifier reached this hook, without synthesizing a recording.
+                let missed = physical != 0 && physical == target && (tracked == 0 || mismatch);
+                if (renew_pending || keyboard.is_none() || (missed && !repaired)) && Instant::now() >= next_retry {
+                    next_retry = Instant::now() + Duration::from_secs(2);
+                    if let Ok(new) = install() {
+                        if let Some(old) = keyboard.replace(new) { let _ = UnhookWindowsHookEx(old); }
+                        repaired = true;
+                        report(if renew_pending { "listener_renewed" } else { "listener_restored" });
+                        renew_pending = false;
+                    } else {
+                        report("listener_retry_failed");
+                    }
+                }
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        report("listener_exit");
     });
+}
+
+#[cfg(test)]
+#[test]
+fn modifier_check_requires_a_stable_discrepancy() {
+    let mut check = ModifierCheck::default();
+    let target = CTRL | META | SHIFT;
+    assert!(!check.confirmed(CTRL, 0, target));
+    assert!(!check.confirmed(CTRL, CTRL, target));
+    assert!(!check.confirmed(CTRL, 0, target));
+    assert!(check.confirmed(CTRL, 0, target));
+    assert!(!check.confirmed(0, target, 0));
+    assert!(!check.confirmed(0, target, 0));
+    assert!(!check.confirmed(0, target, target));
+    assert!(check.confirmed(0, target, target));
+    assert!(!check.confirmed(target, target, target));
 }
 
 fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -167,64 +286,20 @@ pub fn type_text(text: &str) {
     send(&inputs);
 }
 
-/// 借剪贴板 + Ctrl+V 上屏，随后恢复原剪贴板（文本/图片）。两次写入都带
-/// ExcludeClipboardContentFromMonitorProcessing 标记，不进系统剪贴板历史与云同步
 pub fn paste(text: &str) {
-    let Ok(mut cb) = arboard::Clipboard::new() else {
-        type_text(text);
-        return;
-    };
-    let saved_text = cb.get_text().ok();
-    let saved_image = if saved_text.is_none() { cb.get_image().ok() } else { None };
-    if cb.set().exclude_from_monitoring().text(text).is_err() {
-        type_text(text);
-        return;
-    }
-    let seq = unsafe { GetClipboardSequenceNumber() };
-    send(&[
-        key_input(0x11, 0, KEYBD_EVENT_FLAGS(0)),
-        key_input(0x56, 0, KEYBD_EVENT_FLAGS(0)),
-        key_input(0x56, 0, KEYEVENTF_KEYUP),
-        key_input(0x11, 0, KEYEVENTF_KEYUP),
-    ]);
-    if saved_text.is_none() && saved_image.is_none() {
-        return;
-    }
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
-        if unsafe { GetClipboardSequenceNumber() } != seq {
-            return;
-        }
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            if let Some(t) = saved_text {
-                let _ = cb.set().exclude_from_monitoring().text(t);
-            } else if let Some(i) = saved_image {
-                let _ = cb.set().exclude_from_monitoring().image(i);
-            }
-        }
-    });
+    if !paste_verified(text, false) { copy(text); }
 }
 
-/// 借剪贴板 + Ctrl+V 上屏，并将识别结果保留在剪贴板中（不恢复原剪贴板，允许进入剪贴板历史）
 pub fn paste_keep(text: &str) {
-    let Ok(mut cb) = arboard::Clipboard::new() else {
-        type_text(text);
-        return;
-    };
-    if cb.set_text(text).is_err() {
-        type_text(text);
-        return;
-    }
-    send(&[
-        key_input(0x11, 0, KEYBD_EVENT_FLAGS(0)),
-        key_input(0x56, 0, KEYBD_EVENT_FLAGS(0)),
-        key_input(0x56, 0, KEYEVENTF_KEYUP),
-        key_input(0x11, 0, KEYEVENTF_KEYUP),
-    ]);
+    if !paste_verified(text, true) { copy(text); }
 }
 
 unsafe fn uia_focused_element() -> Option<IUIAutomationElement> {
-    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    // UIA runs on the controller's worker threads. Balance COM once per thread.
+    thread_local! {
+        static UIA_COM: AudioCom = AudioCom(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() });
+    }
+    UIA_COM.with(|_| {});
     let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()?;
     uia.GetFocusedElement().ok()
 }
@@ -232,6 +307,7 @@ unsafe fn uia_focused_element() -> Option<IUIAutomationElement> {
 fn uia_focused_text() -> Option<String> {
     unsafe {
         let el = uia_focused_element()?;
+        if el.CurrentIsPassword().ok()?.as_bool() { return None; }
         if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
             if let Ok(val) = vp.CurrentValue() {
                 return Some(val.to_string());
@@ -317,7 +393,7 @@ fn get_clipboard_raw(fmt: u32) -> Option<Vec<u8>> {
 /// - "Clipboard Viewer Ignore"（Ditto / CopyQ / KeePass 通用忽略）
 /// - "ExcludeClipboardContentFromMonitorProcessing"（Windows Win+V 忽略）
 /// - "CanIncludeInClipboardHistory" = 0（Windows 剪贴板历史忽略）
-fn set_clipboard_stealth(fmt: u32, data: &[u8]) -> bool {
+fn set_clipboard_stealth(fmt: u32, data: &[u8], restore_seq: Option<u32>) -> bool {
     unsafe {
         let mut opened = false;
         for _ in 0..5 {
@@ -331,6 +407,7 @@ fn set_clipboard_stealth(fmt: u32, data: &[u8]) -> bool {
             return false;
         }
         let ok = (|| -> bool {
+            if restore_seq.is_some_and(|seq| GetClipboardSequenceNumber() != seq) { return false; }
             if EmptyClipboard().is_err() {
                 return false;
             }
@@ -390,56 +467,64 @@ fn verify_delivery(fg_before: HWND, before: Option<String>, text: &str) -> bool 
     false
 }
 
-/// 瞬间 Ctrl+V 整段粘贴并核验前台焦点是否被抢占：
-/// - keep_clipboard=true：写入剪贴板历史并粘贴，不恢复旧剪贴板
-/// - keep_clipboard=false：原子带 Ditto/Win+V 忽略标记粘贴，500ms 后同样隐身恢复原文本或原图片
-/// 注：Ctrl+V 为瞬时整段粘贴，不再依赖 Electron/富文本异步延迟较高的 UIA 文本轮询，避免用户快速回车发送或占位符导致误判“未输入”。
 pub fn paste_verified(text: &str, keep_clipboard: bool) -> bool {
-    let fg_before = unsafe { GetForegroundWindow() };
+    paste_measured(text, keep_clipboard).delivered
+}
 
-    if keep_clipboard {
-        paste_keep(text);
-        std::thread::sleep(Duration::from_millis(60));
-        let fg_after = unsafe { GetForegroundWindow() };
-        return fg_before.is_invalid() || fg_after == fg_before;
+/// 失败时由控制器按用户选择保留原文，不重放快捷键，也不恢复旧剪贴板。
+pub fn paste_measured(text: &str, keep: bool) -> PasteReport {
+    static PASTE: Mutex<()> = Mutex::new(());
+    let _guard = PASTE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut report = PasteReport { delivered: false, clipboard: None, fallback: false, failure: None };
+    match try_paste(text, keep, &mut report) {
+        Ok(()) => report.delivered = true,
+        Err(reason) => report.failure = Some(reason),
     }
+    report
+}
 
-    let saved: Option<(u32, Vec<u8>)> = get_clipboard_raw(CF_UNICODETEXT)
-        .map(|d| (CF_UNICODETEXT, d))
-        .or_else(|| get_clipboard_raw(CF_DIB).map(|d| (CF_DIB, d)));
-
-    let utf16_bytes: Vec<u8> = text
-        .encode_utf16()
-        .chain(std::iter::once(0u16))
-        .flat_map(|u| u.to_le_bytes())
-        .collect();
-
-    if !set_clipboard_stealth(CF_UNICODETEXT, &utf16_bytes) {
-        return type_text_verified(text);
+fn try_paste(text: &str, keep: bool, report: &mut PasteReport) -> Result<(), &'static str> {
+    let mut target = chord::Target { window: unsafe { GetForegroundWindow() }, sequence: None };
+    target.ready()?;
+    let before = uia_focused_text();
+    target.check()?;
+    let start = Instant::now();
+    let saved = if keep { None } else {
+        get_clipboard_raw(CF_UNICODETEXT).map(|d| (CF_UNICODETEXT, d))
+            .or_else(|| get_clipboard_raw(CF_DIB).map(|d| (CF_DIB, d)))
+    };
+    let written = if keep {
+        copy_checked(text)
+    } else {
+        let utf16: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        set_clipboard_stealth(CF_UNICODETEXT, &utf16, None)
+    };
+    report.clipboard = Some(start.elapsed());
+    if !written {
+        target.ready()?;
+        report.fallback = true;
+        return type_text_verified(text).then_some(()).ok_or("type_check_failed");
     }
-
     let seq = unsafe { GetClipboardSequenceNumber() };
-    send(&[
-        key_input(0x11, 0, KEYBD_EVENT_FLAGS(0)),
-        key_input(0x56, 0, KEYBD_EVENT_FLAGS(0)),
-        key_input(0x56, 0, KEYEVENTF_KEYUP),
-        key_input(0x11, 0, KEYEVENTF_KEYUP),
-    ]);
-
+    target.sequence = Some(seq);
+    target.paste()?;
     std::thread::sleep(Duration::from_millis(60));
-    let fg_after = unsafe { GetForegroundWindow() };
-    let ok = fg_before.is_invalid() || fg_after == fg_before;
-
+    target.sequence = None;
+    target.check()?;
+    if let Some(before) = before {
+        if uia_focused_text().is_some_and(|after| chord::lone_v(&before, &after, text)) {
+            return Err("lone_v");
+        }
+    }
     if let Some((fmt, raw)) = saved {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(500));
-            if unsafe { GetClipboardSequenceNumber() } != seq {
-                return;
+            if unsafe { GetClipboardSequenceNumber() } == seq {
+                let _ = set_clipboard_stealth(fmt, &raw, Some(seq));
             }
-            let _ = set_clipboard_stealth(fmt, &raw);
         });
     }
-    ok
+    Ok(())
 }
 
 /// 纯 SendInput 逐字上屏并核验窗口焦点与文本完整度；若中途被抢焦点或半截截断则返回 false 供调用方写剪贴板兜底
@@ -580,9 +665,11 @@ fn class_name(h: HWND) -> String {
 
 /// 只写剪贴板，不发 Ctrl+V，也不恢复原内容：焦点没有输入框时把文字留在这里
 pub fn copy(text: &str) {
-    if let Ok(mut cb) = arboard::Clipboard::new() {
-        let _ = cb.set_text(text);
-    }
+    let _ = copy_checked(text);
+}
+
+pub fn copy_checked(text: &str) -> bool {
+    arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)).is_ok()
 }
 
 impl FrontApp {

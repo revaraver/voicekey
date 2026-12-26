@@ -15,6 +15,7 @@ pub mod util;
 pub mod sogou;
 pub mod wetype;
 pub mod ifly;
+pub mod timing;
 pub mod ws;
 
 use anyhow::Result;
@@ -28,6 +29,10 @@ pub type Partial = Box<dyn Fn(&str) + Send + Sync>;
 pub trait Engine: Send + Sync {
     /// 消费音频帧，中间结果经 partial 回调，返回最终文本
     async fn run(&self, audio: Audio, partial: Partial) -> Result<String>;
+    /// Engines without optional polishing must still wait for their normal final response.
+    async fn run_with_options(&self, audio: Audio, partial: Partial, _wait_for_final: bool) -> Result<String> {
+        self.run(audio, partial).await
+    }
     /// 预先建连，缩短首包延迟
     async fn prewarm(&self) {}
 }

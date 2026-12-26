@@ -4,6 +4,16 @@
 
 <p align="center">macOS、Windows、iOS、Android 语音输入。桌面端按住或点按快捷键说话；iOS 是带语音的中文键盘；Android 不替换输入法，识别结果写进当前输入框。</p>
 
+## Windows 定制版 v1.14.0-custom
+
+本次发布适用于 Windows 10/11 x64。首次使用推荐下载[安装程序](https://github.com/revaraver/voicekey/releases/download/v1.14.0-custom/VoiceKey-1.14.0-custom-x64-setup.exe)。应用内「设置 → 通用 → 关于」显示 `1.14.0 (定制版)`。
+
+- **微信云端识别**加快积压音频的发送。单渠道关闭「边说边上屏」后，可在「设置 → 输出」选择「等待最终整理」。默认等全部录音识别完成后使用原文，开启后会额外等待整理稿。边说边上屏和多渠道模式仍会等待定稿。
+- **快捷键与粘贴**改进了组合键松开时的判断。快捷键失灵时，可从托盘暂停再恢复监听。整段粘贴遇到按键冲突或焦点变化时会提示，请先检查输入框，避免重复粘贴。
+- **本地诊断**在 `%APPDATA%\VoiceKey\voicekey.log` 记录快捷键状态、识别和上屏耗时等信息，不记录音频、识别原文或剪贴板内容。
+
+**手动升级**　定制版已禁用上游自动更新。请从[本仓库的 Releases](https://github.com/revaraver/voicekey/releases) 下载新版，从系统托盘退出 VoiceKey，再用同类型安装包覆盖安装。使用 ZIP 时请完整解压新版，使用独立 EXE 时替换原程序。设置保存在 `%APPDATA%\VoiceKey\settings.json`，升级时保留此文件。
+
 <p align="center">
   <img src="docs/screenshots/pick-live.png" width="420" alt="候选框：说话时各渠道实时出字">
   <img src="docs/screenshots/pick-done.png" width="420" alt="候选框：定稿后选一条上屏">
@@ -20,9 +30,9 @@
 - **渠道对比**：在设置里录一段话，并排比较各渠道的结果和速度
 - **长按说话**：按住快捷键开始，松开结束
 - **点按说话**：自定义快捷键，点一下开始，停顿 1–5 秒自动结束，再点一下可提前结束
-- **边说边上屏**：识别中的文字实时打到光标处，结束后按定稿修正；关闭后改为结束时一次性粘贴
-- **没焦点不丢字**：焦点不在输入框（或在密码框这类安全输入）时不上屏，识别结果直接留在剪贴板，按 ⌘V / Ctrl+V 自己粘贴即可
-- **麦克风选择**、开机启动、浅色 / 深色主题、应用内自动更新
+- **边说边上屏**在单渠道模式下默认开启，识别中的文字实时打到光标处，结束后按定稿修正。关闭后改为整段上屏，Windows 默认用 Ctrl+V 粘贴，也可改为逐字模拟输入。
+- **剪贴板保留策略**默认选「仅未上屏」。未检测到可输入位置时，默认只复制结果，方便稍后手动粘贴。若发送粘贴快捷键前检测到剪贴板已变化，Windows 定制版会停止粘贴并保留新内容。
+- **麦克风选择**、开机启动、浅色 / 深色主题
 
 ## 截图
 
@@ -30,7 +40,7 @@
 |---|---|
 | <img src="docs/screenshots/settings.png" alt="识别渠道设置"> | <img src="docs/screenshots/compare.png" alt="渠道对比"> |
 
-单渠道模式下，屏幕底部显示声波浮层和实时文字：
+单渠道模式默认显示精简悬浮窗和实时文字。在「设置 → 输出」关闭「精简悬浮窗」即可显示下图中的声波动画。
 
 <p align="center"><img src="docs/screenshots/hud.png" width="420" alt="声波浮层"></p>
 
@@ -59,7 +69,19 @@ Android 8+（arm64）。不替换当前输入法：开启无障碍服务「Voice
 
 ## 安装
 
-从 [Releases](https://github.com/J3n5en/voicekey/releases) 下载桌面端安装包和 Android APK。iOS 不在 Release 里，需从源码构建。
+### Windows 10/11 x64 定制版
+
+| 下载 | 用途 |
+|---|---|
+| [VoiceKey-1.14.0-custom-x64-setup.exe](https://github.com/revaraver/voicekey/releases/download/v1.14.0-custom/VoiceKey-1.14.0-custom-x64-setup.exe) | 常规安装或升级 |
+| [VoiceKey-1.14.0-custom-win-x64.zip](https://github.com/revaraver/voicekey/releases/download/v1.14.0-custom/VoiceKey-1.14.0-custom-win-x64.zip) | 完整解压后运行 |
+| [VoiceKey-1.14.0-custom-win-x64.exe](https://github.com/revaraver/voicekey/releases/download/v1.14.0-custom/VoiceKey-1.14.0-custom-win-x64.exe) | 仅主程序，不含提示音资源 |
+| [中文 / 英文 MSI](https://github.com/revaraver/voicekey/releases/tag/v1.14.0-custom) | 在附件中按安装语言选择 `.msi` |
+| [SHA256SUMS.txt](https://github.com/revaraver/voicekey/releases/download/v1.14.0-custom/SHA256SUMS.txt) | 对照 PowerShell 命令 `Get-FileHash 文件名 -Algorithm SHA256` 的输出校验下载文件 |
+
+### 上游版本
+
+以下安装包和应用内更新说明适用于 [J3n5en/voicekey 的 Releases](https://github.com/J3n5en/voicekey/releases)。iOS 需从源码构建。
 
 | 系统 | 文件 |
 |---|---|
@@ -93,7 +115,9 @@ xattr -dr com.apple.quarantine /Applications/VoiceKey.app
 | 静音自动结束 | 1.5 秒 | 1.5 秒 |
 | 边说边上屏 | 开 | 开 |
 
-单个修饰键可同时作为长按键和点按键：快速点一下为点按，按住超过 0.3 秒为长按。设为组合键的点按快捷键会被拦截，不再传给前台应用。
+长按和点按请选用不同的修饰键。按住长按键约 0.3 秒触发长按。若把同一个修饰键分配给两者，点按优先。含普通键的点按组合会拦截该普通键，纯修饰键组合仍会传给前台应用。
+
+「设置 → 输出」默认删除换行符和句末的中文逗号、句号，保留句中标点。可分别修改或关闭「替换换行符」和「删除句末指定符号」。Windows 界面硬件加速默认关闭，可在「设置 → 通用」开启，重启应用后生效。
 
 **需登录的渠道**：千问 App 和叭哥说要登录官方账号才能用。在「识别渠道」选中渠道后点「登录」，会弹出官方网页，登录完成后窗口自动关闭。也可以手动粘贴浏览器里的登录 Cookie。
 
@@ -136,7 +160,9 @@ npx tauri build                  # Windows：nsis / msi 安装包
 
 ## 发布
 
-推送 `v*` 标签后，GitHub Actions 构建 macOS 通用 DMG、Windows 安装包和 Android 签名 APK，连同应用内更新所需的更新包、`latest.json`（桌面）与 `android.json`（Android）一起创建 Release：
+Windows 定制版单独打包。推送 `v*` 标签会触发上游多平台发布流程，其中排除了 `v*-custom` 标签（如 `v1.14.0-custom`）。
+
+使用 `vX.Y.Z` 标签时，GitHub Actions 构建 macOS 通用 DMG、Windows 安装包和 Android 签名 APK，连同应用内更新所需的更新包、`latest.json`（桌面）与 `android.json`（Android）一起创建 Release。
 
 ```bash
 git tag v1.0.1 && git push origin v1.0.1
@@ -166,7 +192,8 @@ Android 的 versionCode 由标签推导：`vX.Y.Z` → `X×10000 + Y×100 + Z`�
 
 ## 链接
 
-- 安装包：[github.com/J3n5en/voicekey/releases](https://github.com/J3n5en/voicekey/releases/latest)
+- [Windows 定制版下载与更新](https://github.com/revaraver/voicekey/releases)
+- [上游安装包](https://github.com/J3n5en/voicekey/releases/latest)
 - 更新频道：[t.me/EnsoAI_news](https://t.me/EnsoAI_news)
 - 讨论群组：[t.me/EnsoCode_Official](https://t.me/EnsoCode_Official)
 

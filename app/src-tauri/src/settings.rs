@@ -141,6 +141,7 @@ pub struct Settings {
     /// 点按模式静音后自动结束；关闭后只能再点一次结束
     pub silence_stop: bool,
     pub streaming: bool,
+    pub wait_for_final: bool,
     pub live_text: bool,
     pub mic: String,
     /// 多渠道模式下同时识别的渠道（至少 2 个）
@@ -207,6 +208,7 @@ impl Default for Settings {
             silence: 1.5,
             silence_stop: true,
             streaming: true,
+            wait_for_final: false,
             live_text: true,
             mic: String::new(),
             multi: Channel::engines().into_iter().filter(|&c| c != Channel::WetypeOffline && c.login().is_none()).collect(),
@@ -346,6 +348,16 @@ mod tests {
         assert_eq!(s.history_limit, 20);
         assert!(!s.strip_punctuation);
         assert!(!s.force_paste_without_target);
+    }
+
+    #[test]
+    fn finalization_defaults_off_and_can_be_reenabled() {
+        let mut s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!s.wait_for_final);
+        s.wait_for_final = true;
+        let value = serde_json::to_value(s).unwrap();
+        assert_eq!(value["waitForFinal"], true);
+        assert!(serde_json::from_value::<Settings>(value).unwrap().wait_for_final);
     }
 
     #[test]

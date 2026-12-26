@@ -41,10 +41,12 @@ where
     S: Stream<Item = Result<Message, E>> + Unpin,
     E: std::fmt::Display,
 {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let start = Instant::now();
+    let deadline = start + timeout;
     loop {
         let Ok(msg) = tokio::time::timeout_at(deadline, s.next()).await else { return Ok(None) };
         if let Some(d) = data(msg)? {
+            crate::timing::Probe::socket_read(start.elapsed());
             return Ok(Some(d));
         }
     }
@@ -87,7 +89,7 @@ pub async fn recognize(ws: Ws, mut audio: Audio, end: String, partial: Partial, 
         loop {
             tokio::select! {
                 biased;
-                frame = audio.recv(), if !closed => {
+                frame = crate::timing::recv(&mut audio), if !closed => {
                     idle = Instant::now() + IDLE;
                     match frame {
                         Some(pcm) => {

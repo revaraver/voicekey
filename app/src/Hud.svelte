@@ -10,7 +10,16 @@
   onMount(() => {
     call<AppInfo>("get_state").then((i) => applyLook(i.platform, "dark"));
     const un = [
-      on<{ state: string; text?: string; channel?: Channel; minimal?: boolean }>("hud", (p) => (st = { ...st, text: "", ...p })),
+      on<{ state: string; text?: string; channel?: Channel; minimal?: boolean; sample?: [number, number] }>("hud", ({ sample, ...p }) => {
+        st = { ...st, text: "", ...p };
+        if (sample) {
+          const [id, sent] = sample;
+          // Round trip across one rendering opportunity, including WebView scheduling and IPC.
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            void call("hud_frame", { id, sent }).catch(() => {});
+          }));
+        }
+      }),
       on<number>("level", (v) => (level = v)),
     ];
     return () => un.forEach((p) => p.then((f) => f()));

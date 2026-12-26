@@ -14,14 +14,21 @@ pub const FRAME: usize = 320;
 /// 语音前垫的静音，给服务端 VAD 起音
 const LEAD: usize = 10;
 
-/// 先送 200ms 静音，之后最快 20ms 一帧。握手期间积压的音频留在上游，不会一次性灌出去
+/// 先送 200ms 静音，随后按引擎的发送节奏交付完整的 20ms 音频帧。
 pub struct Lead {
     rx: mpsc::Receiver<Vec<i16>>,
+    padding: usize,
 }
 
 impl Lead {
     pub async fn recv(&mut self) -> Option<Vec<i16>> {
-        self.rx.recv().await
+        let frame = self.rx.recv().await;
+        if self.padding > 0 && frame.is_some() {
+            self.padding -= 1;
+        } else if let Some(probe) = crate::timing::Probe::current() {
+            probe.consumed(frame.as_deref());
+        }
+        frame
     }
 }
 
@@ -45,27 +52,92 @@ mod lead_tests {
         assert_eq!(got, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4]);
         assert!(started.elapsed() >= std::time::Duration::from_millis(200));
     }
+
+    #[tokio::test]
+    async fn batched_lead_drains_a_closed_backlog_in_order() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut live = batched_lead(rx, 6);
+        assert_eq!(live.rx.max_capacity(), 12);
+        for i in 1..=27 {
+            tx.send(vec![i; FRAME]).unwrap();
+        }
+        drop(tx);
+        for i in 0..LEAD + 27 {
+            let value = (i + 1).saturating_sub(LEAD) as i16;
+            assert_eq!(live.recv().await.unwrap(), vec![value; FRAME]);
+        }
+        assert!(live.recv().await.is_none());
+    }
+
+    // 用同一个实时采集源测试两条发送路径，模拟微信每 6 帧等一次响应。
+    #[tokio::test]
+    #[ignore = "实时节拍对照，约两分钟"]
+    async fn compare_batch_backlog() {
+        use tokio::time::{sleep, sleep_until, Duration, Instant};
+        async fn drain(mut stream: Lead, frames: usize, delay_ms: u64) -> Instant {
+            for i in 0..frames + LEAD {
+                let expected = (i + 1).saturating_sub(LEAD) as i16;
+                assert_eq!(stream.recv().await.unwrap(), vec![expected; FRAME]);
+                if (i + 1) % 6 == 0 {
+                    sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+            assert!(stream.recv().await.is_none());
+            Instant::now()
+        }
+        async fn compare(frames: usize, delay_ms: u64) {
+            let (tx1, rx1) = mpsc::unbounded_channel();
+            let (tx2, rx2) = mpsc::unbounded_channel();
+            let start = Instant::now();
+            let source = async move {
+                for i in 1..=frames {
+                    sleep_until(start + Duration::from_millis(i as u64 * 20)).await;
+                    tx1.send(vec![i as i16; FRAME]).unwrap();
+                    tx2.send(vec![i as i16; FRAME]).unwrap();
+                }
+                drop((tx1, tx2));
+                Instant::now()
+            };
+            let (stop, old, new) = tokio::join!(source, drain(lead(rx1), frames, delay_ms), drain(batched_lead(rx2, 6), frames, delay_ms));
+            println!("audio_ms={} response_ms={delay_ms} old_drain_ms={} new_drain_ms={}",
+                frames * 20, (old - stop).as_millis(), (new - stop).as_millis());
+            assert!(new - stop < Duration::from_millis(500));
+        }
+        tokio::join!(compare(2445, 47), compare(2400, 61), compare(2550, 65), compare(5793, 60));
+    }
 }
 
-pub fn lead(mut audio: Audio) -> Lead {
-    let (tx, rx) = mpsc::channel(1);
+pub fn lead(audio: Audio) -> Lead {
+    paced_lead(audio, None)
+}
+
+/// 一问一答的引擎等待上一批响应时，允许准备后续两批，不增加并发请求。
+pub(crate) fn batched_lead(audio: Audio, batch: usize) -> Lead {
+    paced_lead(audio, Some(batch))
+}
+
+fn paced_lead(mut audio: Audio, batch: Option<usize>) -> Lead {
+    let (tx, rx) = mpsc::channel(batch.map_or(1, |n| 2 * n));
     tokio::spawn(async move {
         let mut next = tokio::time::Instant::now();
         for _ in 0..LEAD {
-            if !emit(&tx, vec![0; FRAME], &mut next).await {
+            if !emit(&tx, vec![0; FRAME], &mut next, 20).await {
                 return;
             }
         }
         while let Some(frame) = audio.recv().await {
-            if !emit(&tx, frame, &mut next).await {
+            // 只加快已采集帧的交付，不改采样率。积压不足一批后恢复实时节奏，
+            // 停录后按相同的追赶速率发完队尾，不能因发送端关闭而丢掉剩余帧。
+            let catch_up = batch.is_some_and(|n| audio.len() >= n || audio.is_closed());
+            if !emit(&tx, frame, &mut next, if catch_up { 10 } else { 20 }).await {
                 return;
             }
         }
     });
-    Lead { rx }
+    Lead { rx, padding: LEAD }
 }
 
-async fn emit(tx: &mpsc::Sender<Vec<i16>>, frame: Vec<i16>, next: &mut tokio::time::Instant) -> bool {
+async fn emit(tx: &mpsc::Sender<Vec<i16>>, frame: Vec<i16>, next: &mut tokio::time::Instant, interval_ms: u64) -> bool {
     let now = tokio::time::Instant::now();
     if *next > now {
         tokio::time::sleep_until(*next).await;
@@ -75,7 +147,7 @@ async fn emit(tx: &mpsc::Sender<Vec<i16>>, frame: Vec<i16>, next: &mut tokio::ti
     if tx.send(frame).await.is_err() {
         return false;
     }
-    *next += tokio::time::Duration::from_millis(20);
+    *next += tokio::time::Duration::from_millis(interval_ms);
     true
 }
 
@@ -148,10 +220,21 @@ pub fn microphones() -> Vec<String> {
     return devices::microphones();
 
     #[cfg(not(target_os = "macos"))]
-    cpal::default_host()
-        .input_devices()
-        .map(|it| it.filter_map(|d| d.name().ok()).collect())
-        .unwrap_or_default()
+    input_devices(&cpal::default_host()).map(|it| it.filter_map(|d| d.name().ok()).collect()).unwrap_or_default()
+}
+
+// CPAL 0.15 WASAPI input_devices() probes all sample rates and formats. Its
+// IsFormatSupported path leaks closest-match allocations on repeated scans.
+// Recorder::start uses only the default format. WASAPI rejects render endpoints
+// in default_input_config(), so this also works for devices with identical names.
+#[cfg(windows)]
+fn input_devices(host: &cpal::Host) -> Option<impl Iterator<Item = cpal::Device>> {
+    Some(host.devices().ok()?.filter(|device| device.default_input_config().is_ok()))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn input_devices(host: &cpal::Host) -> Option<impl Iterator<Item = cpal::Device>> {
+    host.input_devices().ok()
 }
 
 #[cfg(target_os = "macos")]
@@ -168,7 +251,7 @@ fn selected_device(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
         })
     }
     #[cfg(not(target_os = "macos"))]
-    host.input_devices().ok()?.find(|d| d.name().ok().as_deref() == Some(name))
+    input_devices(host)?.find(|d| d.name().ok().as_deref() == Some(name))
 }
 
 #[cfg(not(target_os = "macos"))]

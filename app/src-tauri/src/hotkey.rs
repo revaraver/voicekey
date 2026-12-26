@@ -15,6 +15,7 @@ pub enum HotEvent {
     LongPress,
     Release,
     Tap,
+    Debounced,
     /// 长按被取消，或短按没有变成点按
     Cancel,
     Escape,
@@ -99,7 +100,45 @@ struct State {
 
 pub fn start(shared: Arc<Shared>, tx: UnboundedSender<HotEvent>) {
     let state = Arc::new(Mutex::new(State::default()));
+    #[cfg(not(windows))]
     pf::start_hook(Box::new(move |e| handle(&shared, &state, &tx, e)));
+    #[cfg(windows)]
+    {
+        let watch = shared.clone();
+        let (reset_state, reset_tx) = (state.clone(), tx.clone());
+        pf::start_hook_monitored(
+            Box::new(move |e| handle(&shared, &state, &tx, e)),
+            move || {
+                if watch.paused.load(Ordering::Relaxed) || watch.recording.load(Ordering::Relaxed) { return 0; }
+                watch.config.read().unwrap().tap.as_ref().and_then(Shortcut::mod_combo_mask).unwrap_or(0)
+            },
+            move || reset_modifiers(&mut reset_state.lock().unwrap(), &reset_tx),
+            crate::diagnostics::hotkey,
+        );
+    }
+}
+
+// 系统连续确认所有修饰键已松开。只结束已激活的长按，不补发点按，也不动鼠标长按。
+#[cfg(windows)]
+fn reset_modifiers(s: &mut State, tx: &UnboundedSender<HotEvent>) {
+    s.tap_combo_down = false;
+    let modifier_chord = s.chord_on && !s.held_mods.is_empty();
+    s.held_mods.clear();
+    let single = s.down_code.is_some_and(|code| pf::modifier(code).is_some());
+    if single || modifier_chord {
+        s.gen += 1;
+        let active = (single && s.active) || (modifier_chord && s.chord_active);
+        if single {
+            s.down_code = None;
+            s.active = false;
+            s.pressed_at = None;
+        }
+        if modifier_chord {
+            s.chord_on = false;
+            s.chord_active = false;
+        }
+        let _ = tx.send(if active { HotEvent::Release } else { HotEvent::Cancel });
+    }
 }
 
 fn handle(sh: &Shared, st: &Arc<Mutex<State>>, tx: &UnboundedSender<HotEvent>, e: &KeyEvent) -> bool {
@@ -192,6 +231,10 @@ fn handle(sh: &Shared, st: &Arc<Mutex<State>>, tx: &UnboundedSender<HotEvent>, e
             if let Some(t) = cfg.tap.as_ref().filter(|t| t.is_mod_combo()) {
                 if let Some(target_mask) = t.mod_combo_mask() {
                     let cur_mask = e.mods & MOD_MASK;
+                    // 即使上一轮松键被别的程序截走，下一轮不完整的组合也能解除锁存。
+                    if cur_mask & target_mask != target_mask {
+                        s.tap_combo_down = false;
+                    }
                     if pressed && cur_mask == target_mask {
                         if !s.tap_combo_down {
                             s.tap_combo_down = true;
@@ -210,11 +253,11 @@ fn handle(sh: &Shared, st: &Arc<Mutex<State>>, tx: &UnboundedSender<HotEvent>, e
                             if !debounced {
                                 s.tap_combo_last = Some(Instant::now());
                                 let _ = tx.send(HotEvent::Tap);
+                            } else {
+                                let _ = tx.send(HotEvent::Debounced);
                             }
                         }
                         return false;
-                    } else if !pressed && cur_mask != target_mask {
-                        s.tap_combo_down = false;
                     }
                 }
             }
@@ -302,8 +345,11 @@ fn chord(c: &Chord, s: &mut State, st: &Arc<Mutex<State>>, tx: &UnboundedSender<
     track(s, e);
     let exact = s.held_key == c.key && s.held_mods.len() == c.mods.len() && c.mods.iter().all(|m| s.held_mods.contains(m));
     let kept = c.mods.iter().all(|m| s.held_mods.contains(m)) && (c.key.is_none() || s.held_key == c.key);
-    // 含普通键时只在该键按下那一刻开始，避免先按键再按修饰键时误触
-    let starts = c.key.is_none() || (e.kind == KeyKind::Down && Some(e.code) == c.key && !e.repeat);
+    // 只在组合成员新按下时起计。松开 Ctrl 留下 Shift+Win 不能重新预开麦。
+    let starts = !e.repeat && match c.key {
+        Some(key) => e.kind == KeyKind::Down && e.code == key,
+        None => e.kind == KeyKind::Modifier(true) && c.mods.contains(&e.code),
+    };
     if !s.chord_on && exact && starts {
         if s.down_code.is_some() && !s.active {
             cancel_pending(s, tx);
@@ -338,7 +384,7 @@ fn track(s: &mut State, e: &KeyEvent) {
             if pf::modifier(e.code).is_none() {
                 return;
             }
-            s.held_mods.retain(|&c| c != e.code);
+            s.held_mods.retain(|&c| c != e.code && pf::modifier(c).is_some_and(|(flag, _)| e.mods & flag != 0));
             if down {
                 s.held_mods.push(e.code);
             } else if e.mods & (MOD_MASK | pf::FN) == 0 {
@@ -532,6 +578,103 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(HotEvent::Tap)));
     }
 
+    fn overlapping_shortcuts() -> Shared {
+        let sh = Shared::default();
+        let mut cfg = sh.config.write().unwrap();
+        cfg.set_hold(&[mod_code(pf::SHIFT), mod_code(pf::META)]);
+        cfg.tap = Some(Shortcut { code: mod_code(pf::SHIFT), mods: pf::CTRL | pf::META, name: String::new() });
+        drop(cfg);
+        sh
+    }
+
+    #[test]
+    fn releasing_ctrl_from_tap_must_not_arm_hold() {
+        let sh = overlapping_shortcuts();
+        let st = Arc::new(Mutex::new(State::default()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let pair = pf::SHIFT | pf::META;
+        let step = |flag, pressed, mask| handle(&sh, &st, &tx, &ev(KeyKind::Modifier(pressed), mod_code(flag), mask));
+        step(pf::CTRL, true, pf::CTRL);
+        step(pf::META, true, pf::CTRL | pf::META);
+        step(pf::SHIFT, true, pf::CTRL | pair);
+        assert!(matches!(rx.try_recv(), Ok(HotEvent::Tap)));
+        step(pf::CTRL, false, pair);
+        assert!(rx.try_recv().is_err(), "Ctrl up must not start another recording");
+        assert!(!st.lock().unwrap().chord_on);
+    }
+
+    #[test]
+    fn fresh_combo_after_unobserved_release_triggers_again() {
+        let sh = overlapping_shortcuts();
+        let st = Arc::new(Mutex::new(State { tap_combo_down: true, ..State::default() }));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut mask = 0;
+        for flag in [pf::CTRL, pf::META, pf::SHIFT] {
+            mask |= flag;
+            handle(&sh, &st, &tx, &ev(KeyKind::Modifier(true), mod_code(flag), mask));
+        }
+        assert!(matches!(rx.try_recv(), Ok(HotEvent::Tap)));
+    }
+
+    #[test]
+    fn stale_modifier_must_not_block_fresh_hold() {
+        let sh = overlapping_shortcuts();
+        let st = Arc::new(Mutex::new(State { held_mods: vec![mod_code(pf::ALT)], ..State::default() }));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut mask = 0;
+        for flag in [pf::SHIFT, pf::META] {
+            mask |= flag;
+            handle(&sh, &st, &tx, &ev(KeyKind::Modifier(true), mod_code(flag), mask));
+        }
+        assert!(matches!(rx.try_recv(), Ok(HotEvent::Press)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovery_releases_hold_once_and_never_starts_a_tap() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = State { held_mods: vec![mod_code(pf::SHIFT)], chord_on: true, chord_active: true, tap_combo_down: true, ..State::default() };
+        reset_modifiers(&mut s, &tx);
+        reset_modifiers(&mut s, &tx);
+        assert!(!s.tap_combo_down && !s.chord_on);
+        assert!(matches!(rx.try_recv(), Ok(HotEvent::Release)));
+        assert!(rx.try_recv().is_err());
+        s.down_code = Some(pf::MOUSE_BASE + 4);
+        s.active = true;
+        reset_modifiers(&mut s, &tx);
+        assert!(s.active && rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn overlapping_combos_emit_one_tap_in_all_press_and_release_orders() {
+        let orders = [[0,1,2], [0,2,1], [1,0,2], [1,2,0], [2,0,1], [2,1,0]];
+        let flags = [pf::CTRL, pf::META, pf::SHIFT];
+        for down in orders {
+            for up in orders {
+                let sh = overlapping_shortcuts();
+                let st = Arc::new(Mutex::new(State::default()));
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let mut mask = 0;
+                for (pressed, order) in [(true, down), (false, up)] {
+                    for i in order {
+                        let flag = flags[i];
+                        if pressed { mask |= flag; } else { mask &= !flag; }
+                        handle(&sh, &st, &tx, &ev(KeyKind::Modifier(pressed), mod_code(flag), mask));
+                    }
+                }
+                let mut taps = 0;
+                while let Ok(event) = rx.try_recv() {
+                    match event {
+                        HotEvent::Tap => taps += 1,
+                        HotEvent::Press | HotEvent::Cancel if taps == 0 => (),
+                        other => panic!("{down:?}/{up:?}: {other:?}"),
+                    }
+                }
+                assert_eq!(taps, 1);
+                assert!(!st.lock().unwrap().chord_on);
+            }
+        }
+    }
     #[test]
     fn mouse_button_hold_long_press_and_release() {
         let side = pf::MOUSE_BASE + 4;

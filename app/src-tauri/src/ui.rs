@@ -173,6 +173,10 @@ fn current_channel<R: Runtime>(app: &AppHandle<R>) -> Channel {
 
 /// 胶囊浮层：state = listen | wait | error | info
 pub fn hud<R: Runtime>(app: &AppHandle<R>, state: &str, text: &str, ch: Channel) {
+    hud_preview(app, state, text, ch, None);
+}
+
+pub fn hud_preview<R: Runtime>(app: &AppHandle<R>, state: &str, text: &str, ch: Channel, sample: Option<(u64, u64)>) {
     let (enabled, minimal) = {
         let app_state = app.state::<AppState>();
         let s = app_state.settings.read().unwrap();
@@ -186,7 +190,7 @@ pub fn hud<R: Runtime>(app: &AppHandle<R>, state: &str, text: &str, ch: Channel)
         return;
     }
     HUD_TOKEN.fetch_add(1, Ordering::Relaxed);
-    let _ = app.emit_to("hud", "hud", json!({ "state": state, "text": text, "channel": ch, "minimal": minimal }));
+    let _ = app.emit_to("hud", "hud", json!({ "state": state, "text": text, "channel": ch, "minimal": minimal, "sample": sample }));
     let Some(w) = app.get_webview_window("hud") else { return };
     if !w.is_visible().unwrap_or(false) {
         if let Some(a) = cursor_area(app) {
